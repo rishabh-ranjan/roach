@@ -366,6 +366,7 @@ def hold(
     name: str,
     log_root: Path | str,
     idle_exit_secs: int | None = None,
+    array: str | None = None,
 ) -> str:
     """Queue a job that holds ``resources`` and does nothing, and return its id.
 
@@ -381,6 +382,11 @@ def hold(
     step runs, so preemption's grace goes to the step's checkpoint instead of
     ending the job under it. SIGUSR2 to its batch step
     (``scancel --signal=USR2 --batch <id>``) restarts the idle clock.
+
+    ``array`` (sbatch's ``--array``, e.g. ``"0-15%4"``) queues that many holds as
+    one job array; the returned id is the array's. A capped array keeps its
+    waiting tasks at the array's own age, so each hold that ends hands on to the
+    next. Each task is a job of its own for ``submit(..., inside=<its job id>)``.
     """
     log_root = home(log_root)
     log = f"{log_root}/hold_{name}_%j.out"
@@ -392,6 +398,8 @@ def hold(
         f"--output={log}",
         f"--error={log}",
     ]
+    if array is not None:
+        flags.append(f"--array={array}")
     script = None
     if idle_exit_secs is None:
         flags += ["--wrap", "'sleep infinity'"]
@@ -419,5 +427,5 @@ done
     on_cluster(cluster, f'mkdir -p "{log_root}"')
     out = on_cluster(cluster, "sbatch " + " ".join(flags), stdin=script)
     job_id = out.split()[-1]
-    print(f"hold-{name}: job {job_id}  ({resources.nodes} node(s), {resources.time})")
+    print(f"hold-{name}: job {job_id}  ({resources.nodes} node(s), {resources.time}{f', array {array}' if array else ''})")
     return job_id
