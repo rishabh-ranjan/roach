@@ -44,12 +44,13 @@ pixi run test
 Run a python function on slurm -- one job, one rank per GPU, resumable across
 preemption and the wall clock. **[roach/slurm/README.md](roach/slurm/README.md)**.
 
-## ilctop
+## ilctop & marlowetop
 
-`ilctop`: GPUs, CPUs and jobs on the ILC cluster at a glance -- who holds which
-card under which qos, what is free, and live utilisation of your own jobs.
-`ilctop -w` refreshes; `ilctop --json` prints the same data as records, for
-scripts and agents. Installed with the package: `pixi run ilctop`.
+`ilctop` and `marlowetop`: GPUs, CPUs and jobs on ILC and Marlowe at a glance --
+who holds which card under which qos/partition, what is free, and live
+utilisation of your own jobs (plus GPU-hour budget on Marlowe). `-w` refreshes;
+`ilctop --json` prints the same data as records, for scripts and agents.
+Installed with the package: `pixi run ilctop`, `pixi run marlowetop`.
 
 ## claude code skills
 
