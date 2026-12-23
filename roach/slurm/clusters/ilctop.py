@@ -39,6 +39,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1062,6 +1063,23 @@ def as_json(nodes, running, my, pending, cpus):
                       nodes=p["nn"], exclusive=p["excl"]) for p in pending])
 
 
+def run_remote(argv, capture=False):
+    parts = [
+        "ILCTOP_REMOTE=1",
+        "COLUMNS=%d" % term_width(),
+        "FORCE_COLOR=1" if USE_COLOR else "NO_COLOR=1",
+    ]
+    args_str = (" " + " ".join(shlex.quote(a) for a in argv)) if argv else ""
+    remote = "%s exec python3 -%s" % (" ".join(parts), args_str)
+    cmd = ["ssh"]
+    if not sys.stdin.isatty():
+        cmd += ["-o", "BatchMode=yes"]
+    cmd += ["ilc", "sh -c " + shlex.quote(remote)]
+    with open(__file__, "rb") as f:
+        return subprocess.run(cmd, stdin=f,
+                              stdout=subprocess.PIPE if capture else None)
+
+
 def main():
     ap = argparse.ArgumentParser(description="at-a-glance ILC cluster GPU/job view")
     ap.add_argument("-w", "--watch", nargs="?", type=float, const=5.0, default=None,
@@ -1071,6 +1089,25 @@ def main():
     ap.add_argument("-j", "--json", action="store_true",
                     help="print the data as json, for scripts and agents")
     args = ap.parse_args()
+
+    if not (os.path.isdir("/dfs/user") and shutil.which("sinfo")):
+        if os.environ.get("ILCTOP_REMOTE"):
+            sys.exit("ilctop: ILC cluster not found on remote host")
+        rargs = (["-n"] if args.no_live else []) + (["--json"] if args.json else [])
+        try:
+            if args.watch:
+                while True:
+                    p = run_remote(rargs, capture=True)
+                    if p.returncode != 0:
+                        sys.exit(p.returncode)
+                    sys.stdout.buffer.write(b"\033[H\033[2J" + p.stdout)
+                    sys.stdout.buffer.flush()
+                    time.sleep(args.watch)
+            else:
+                sys.exit(run_remote(rargs).returncode)
+        except KeyboardInterrupt:
+            pass
+        return
 
     if args.json:
         print(json.dumps(as_json(*collect(args.no_live)), indent=1))

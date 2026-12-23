@@ -40,6 +40,7 @@ import argparse
 import datetime
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1050,6 +1051,25 @@ def build(no_live):
     return render(nodes, running, my, pending, cpus, budget, width)
 
 
+def run_remote(argv, capture=False):
+    parts = [
+        'PATH="/cm/shared/apps/slurm/current/bin:$PATH"',
+        "SLURM_CONF=/cm/shared/apps/slurm/var/etc/slurm/slurm.conf",
+        "MARLOWETOP_REMOTE=1",
+        "COLUMNS=%d" % term_width(),
+        "FORCE_COLOR=1" if USE_COLOR else "NO_COLOR=1",
+    ]
+    args_str = (" " + " ".join(shlex.quote(a) for a in argv)) if argv else ""
+    remote = "%s exec python3 -%s" % (" ".join(parts), args_str)
+    cmd = ["ssh"]
+    if not sys.stdin.isatty():
+        cmd += ["-o", "BatchMode=yes"]
+    cmd += ["marlowe", "sh -c " + shlex.quote(remote)]
+    with open(__file__, "rb") as f:
+        return subprocess.run(cmd, stdin=f,
+                              stdout=subprocess.PIPE if capture else None)
+
+
 def main():
     ap = argparse.ArgumentParser(description="at-a-glance Marlowe cluster GPU/job view")
     ap.add_argument("-w", "--watch", nargs="?", type=float, const=5.0, default=None,
@@ -1057,6 +1077,25 @@ def main():
     ap.add_argument("-n", "--no-live", action="store_true",
                     help="skip per-job srun probes (SLURM allocation view only, fast)")
     args = ap.parse_args()
+
+    if not os.path.isdir("/marlowe"):
+        if os.environ.get("MARLOWETOP_REMOTE"):
+            sys.exit("marlowetop: /marlowe not found on remote host")
+        rargs = ["-n"] if args.no_live else []
+        try:
+            if args.watch:
+                while True:
+                    p = run_remote(rargs, capture=True)
+                    if p.returncode != 0:
+                        sys.exit(p.returncode)
+                    sys.stdout.buffer.write(b"\033[H\033[2J" + p.stdout)
+                    sys.stdout.buffer.flush()
+                    time.sleep(args.watch)
+            else:
+                sys.exit(run_remote(rargs).returncode)
+        except KeyboardInterrupt:
+            pass
+        return
 
     if args.watch:
         try:
