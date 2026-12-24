@@ -31,9 +31,10 @@ and the route when you hold several jobs on one node), using nvidia-smi and
 the cgroup-v1 accounting. The kernel only exposes your own GPUs to you, so
 everyone else is shown from the SLURM allocation view.
 
-Colours are emitted as plain 16-colour SGR codes for maximum terminal
-compatibility; this is also what makes `watch marlowetop` look exactly like a
-direct run (watch forwards those, but drops 256-colour sequences).
+Colours use fixed xterm-256 indices selected from the terminal's background
+luminance (OSC 11 / COLORFGBG, with a dual-mode fallback) and default
+foreground for primary text, so output stays legible across light/dark modes,
+arbitrary terminal colour schemes, and `watch -c marlowetop`.
 """
 
 import argparse
@@ -86,26 +87,109 @@ USE_COLOR = ((sys.stdout.isatty() or "FORCE_COLOR" in os.environ or WATCH_MODE)
              and "NO_COLOR" not in os.environ)
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
-# Plain 16-colour SGR foregrounds, picked by hand: single-character glyphs need
-# dark, saturated inks, and every terminal (and `watch`) renders these the same.
-RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, BLACK = 31, 32, 33, 34, 35, 36, 30
-# grey is the ink for everything that does not change while you watch:
-# units, allocations and labels
-GRAY = 90
-ITALIC = 3                       # marks exclusive (whole-node) allocations
-DIM = 2                          # faintest ink, for incidental detail
-NAME_MAX = 16                # floor for the (adaptive) job-name column
-COL_GAP_MIN = 5              # spaces the name column must leave between cells
-# Only the dark half of the palette (30-37) inks the glyphs: the bright
-# variants wash out, which is what makes single characters hard to read.
-# Marlowe schedules by partition, not qos (batch<->medium, preempt<->normal,
-# hero<->large), so the partition is what is inked.
-QOS_FG = {
-    "hero": (RED,),
-    "batch": (CYAN,),
-    "preempt": (GREEN,),
+PALETTES = {
+    "light": dict(RED="38;5;160", GREEN="38;5;28", AMBER="38;5;130",
+                  CYAN="38;5;24", PURPLE="38;5;91", GRAY="38;5;242"),
+    "dark":  dict(RED="38;5;203", GREEN="38;5;114", AMBER="38;5;221",
+                  CYAN="38;5;81", PURPLE="38;5;141", GRAY="38;5;245"),
+    "auto":  dict(RED="38;5;167", GREEN="38;5;28", AMBER="38;5;166",
+                  CYAN="38;5;31", PURPLE="38;5;134", GRAY="38;5;244"),
 }
-QOS_DEFAULT_FG = (BLACK,)
+ITALIC = 3
+DIM = 2
+NAME_MAX = 16
+COL_GAP_MIN = 5
+QOS_DEFAULT_FG = ()
+THEME = "auto"
+
+
+def _query_bg_luminance():
+    if WATCH_MODE or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    if os.environ.get("TERM", "") in ("", "dumb"):
+        return None
+    try:
+        import select
+        import termios
+    except ImportError:
+        return None
+    fd = sys.stdin.fileno()
+    try:
+        old = termios.tcgetattr(fd)
+    except termios.error:
+        return None
+    buf = b""
+    try:
+        new = termios.tcgetattr(fd)
+        new[3] &= ~(termios.ECHO | termios.ICANON)
+        new[6][termios.VMIN] = 0
+        new[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, new)
+        os.write(sys.stdout.fileno(), b"\033]11;?\033\\\033[c")
+        deadline = time.monotonic() + 0.15
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            r, _, _ = select.select([fd], [], [], rem)
+            if not r:
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            if re.search(rb"\033\[[?>=]?[0-9;]*c", buf):
+                break
+    except OSError:
+        return None
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, old)
+        except termios.error:
+            pass
+    m = re.search(rb"rgb:([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+)", buf)
+    if not m:
+        return None
+    r, g, b = (int(x, 16) / ((1 << (4 * len(x))) - 1) for x in m.groups())
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _colorfgbg_theme():
+    parts = os.environ.get("COLORFGBG", "").split(";")
+    if len(parts) < 2 or not parts[-1].isdigit():
+        return None
+    bg = int(parts[-1])
+    if bg == 7 or 9 <= bg <= 15:
+        return "light"
+    if 0 <= bg <= 8:
+        return "dark"
+    return None
+
+
+def detect_theme():
+    env = os.environ.get("TOP_THEME", "").lower()
+    if env in PALETTES:
+        return env
+    lum = _query_bg_luminance()
+    if lum is not None:
+        return "light" if lum >= 0.5 else "dark"
+    return _colorfgbg_theme() or "auto"
+
+
+def init_palette(theme="auto"):
+    global THEME, RED, GREEN, AMBER, CYAN, PURPLE, GRAY, QOS_FG
+    THEME = theme if theme in PALETTES else "auto"
+    p = PALETTES[THEME]
+    RED, GREEN, AMBER = p["RED"], p["GREEN"], p["AMBER"]
+    CYAN, PURPLE, GRAY = p["CYAN"], p["PURPLE"], p["GRAY"]
+    QOS_FG = {
+        "hero": (RED,),
+        "batch": (CYAN,),
+        "preempt": (GREEN,),
+    }
+
+
+init_palette("auto")
 # every node is 8 x H100; the gres carries no type, so "h100" is assumed
 GPU_TYPE_ORDER = ["h100"]
 DEFAULT_GPU_TYPE = "h100"
@@ -133,7 +217,6 @@ def term_width():
 
 
 def paint(s, *codes):
-    """Colour `s`; the palette is 16-colour throughout (see QOS_FG)."""
     if not USE_COLOR or not codes:
         return s
     return "\033[" + ";".join(str(c) for c in codes) + "m" + s + "\033[0m"
@@ -172,7 +255,7 @@ def qos_split(pairs):
     qs = sorted(tot, key=lambda q: (QOS_ORDER.index(q) if q in QOS_ORDER
                                     else len(QOS_ORDER), q))
     return paint(", ", GRAY).join(
-        paint("%d" % tot[q], BLACK) + " " + paint(q, *qos_codes(q)) for q in qs)
+        "%d %s" % (tot[q], paint(q, *qos_codes(q))) for q in qs)
 
 
 def run(cmd, timeout=20):
@@ -489,7 +572,7 @@ def fmt_g(gib):
 
 
 def gutil_codes(u):
-    return (GREEN,) if u >= 70 else (MAGENTA,) if u >= 30 else (RED,)
+    return (GREEN,) if u >= 70 else (AMBER,) if u >= 30 else (RED,)
 
 
 def vtrunc(s, n):
@@ -643,14 +726,13 @@ def render(nodes, running, my, pending, cpus, budget, width):
     tt = sorted(total_type, key=lambda t: (GPU_TYPE_ORDER.index(t)
                 if t in GPU_TYPE_ORDER else len(GPU_TYPE_ORDER), t))
     def free_cells(rows):
-        """rows: [(label, free, total)] -> cells with columns aligned in-section."""
-        # key right-aligned; both sides of the slash right-aligned, as in the
-        # "my cpus"/"my gpus" sections
+        if not rows:
+            return []
         lw = max(len(r[0]) for r in rows)
         nw = max(len(str(r[1])) for r in rows)
         dw = max(len(str(r[2])) for r in rows)
         return [pad(paint("%*s" % (lw, r[0]), GRAY), lw, right=True) + " "
-                + pad(paint(str(r[1]), BLACK if r[1] > 0 else RED), nw, right=True)
+                + pad(str(r[1]) if r[1] > 0 else paint(str(r[1]), RED), nw, right=True)
                 + "/" + pad(paint(str(r[2]), GRAY), dw, right=True) for r in rows]
 
     rows = []
@@ -662,7 +744,7 @@ def render(nodes, running, my, pending, cpus, budget, width):
         rows.append((disp_type(t), total_type[t] - u, total_type[t]))
     sec_gpus_free = L = []
     L.append(paint("free gpus", 1) + " " + paint("(", GRAY)
-             + paint("%d" % (tot_all - used_all), BLACK)
+             + "%d" % (tot_all - used_all)
              + paint("/%d)" % tot_all, GRAY))
     pack_cells(L, free_cells(rows), width, gap=2, indent="  ")
 
@@ -677,7 +759,7 @@ def render(nodes, running, my, pending, cpus, budget, width):
         crows = [(f, fam_idle[f], fam_tot[f])
                  for f in sorted(fam_tot, key=lambda f: (-fam_tot[f], f))]
         L.append(paint("free cpus", 1) + " " + paint("(", GRAY)
-                 + paint("%d" % sum(fam_idle.values()), BLACK)
+                 + "%d" % sum(fam_idle.values())
                  + paint("/%d)" % sum(fam_tot.values()), GRAY))
         pack_cells(L, free_cells(crows), width, gap=2, indent="  ")
 
@@ -712,9 +794,9 @@ def render(nodes, running, my, pending, cpus, budget, width):
         pack_cells(L, leg, width, indent="  ")
 
     # ---- gpu map, packed into columns ----
-    label_w = max(len(short_node(n)) for n in nodes)
-    type_w = max(len(disp_type(nodes[n]["type"])) for n in nodes)
-    glyph_w = max(nodes[n]["cap"] for n in nodes)
+    label_w = max([len(short_node(n)) for n in nodes] or [1])
+    type_w = max([len(disp_type(nodes[n]["type"])) for n in nodes] or [1])
+    glyph_w = max([nodes[n]["cap"] for n in nodes] or [0])
     nlist = sorted(nodes, key=lambda n: ((GPU_TYPE_ORDER.index(nodes[n]["type"])
               if nodes[n]["type"] in GPU_TYPE_ORDER else len(GPU_TYPE_ORDER),) + natkey(n)))
 
@@ -776,8 +858,7 @@ def render(nodes, running, my, pending, cpus, budget, width):
         eta_w = max([vlen(fmt_eta(p["eta"], now)) for p in pending] or [0])
 
         def num(s, hot=False):
-            """Numerators are inked like the free counts; red when nearly full."""
-            return paint(s, RED if hot else BLACK)
+            return paint(s, RED) if hot else s
 
         def job_alloc(j):
             live = j.get("live") or {}
@@ -797,13 +878,13 @@ def render(nodes, running, my, pending, cpus, budget, width):
             live = j.get("live") or {}
             cores = live.get("cores")
             # denominators right-aligned, so the unit hugs its number
-            cu = pad(paint("%.1f" % cores if cores is not None else "?",
-                           *((BLACK,) if cores is not None else (GRAY,))), cu_nw,
+            cu = pad("%.1f" % cores if cores is not None else paint("?", GRAY), cu_nw,
                      right=True) + "/" + pad(paint("%dc" % j["cpu"], GRAY), cu_dw, right=True)
             alloc = job_alloc(j)
             if live.get("anon") is not None and alloc:
                 hot = live["anon"] / alloc > 0.9
-                num = paint("%.0f" % hum_gib(live["anon"]), RED if hot else BLACK)
+                mstr = "%.0f" % hum_gib(live["anon"])
+                num = paint(mstr, RED) if hot else mstr
             else:
                 num = paint("?", GRAY)
             den = (paint("%.0fG" % hum_gib(alloc), GRAY) if alloc
@@ -830,15 +911,15 @@ def render(nodes, running, my, pending, cpus, budget, width):
                     + pad(paint("?", GRAY), gm_dw, right=True) + " " \
                     + pad(paint("?", GRAY), gp_w, right=True)
             # the memory denominator is right-aligned, so G and W sit one apart
-            mem = pad(paint("%.0f" % (gp["mu"] / 1024),
-                            *((RED,) if gp["mu"] / gp["mt"] > 0.9 else (BLACK,))),
+            mstr = "%.0f" % (gp["mu"] / 1024)
+            mem = pad(paint(mstr, RED) if gp["mt"] and gp["mu"] / gp["mt"] > 0.9 else mstr,
                       gm_nw, right=True) + "/" \
                 + pad(paint("%.0fG" % (gp["mt"] / 1024), GRAY), gm_dw, right=True)
             return "%s%s %s %s" % (head,
                                    pad(unit(paint("%.0f" % gp["util"],
                                                    *gutil_codes(gp["util"])), "%"),
                                        gu_w, right=True),
-                                   mem, pad(unit(paint("%.0f" % gp["pw"], BLACK), "W"), gp_w, right=True))
+                                   mem, pad(unit("%.0f" % gp["pw"], "W"), gp_w, right=True))
 
         def job_name(j, nm, w):
             # bold and inked with the job's qos, italic when it holds nodes
@@ -952,8 +1033,7 @@ def render(nodes, running, my, pending, cpus, budget, width):
             groups.setdefault(why, []).append(pend_cell(p, want))
         why_w = max([len(w) for w in groups] or [0])
         for why, cells in groups.items():
-            # the quietest ink there is: the label is context, not news
-            grid_lines(sec_pending, paint(pad(why, why_w), DIM, BLACK), cells,
+            grid_lines(sec_pending, paint(pad(why, why_w), GRAY), cells,
                        width, gap=COL_GAP_MIN)
         # the header stays even when the queue is empty, so its absence is
         # never mistaken for the section having scrolled off
@@ -969,8 +1049,9 @@ def render(nodes, running, my, pending, cpus, budget, width):
         for a, used, lim in budget:
             uh, lh = used / 60, lim / 60
             hot = lim and used / lim > 0.9
+            u_str = "%.0f" % uh
             cells.append(pad(paint(a, GRAY), aw) + " "
-                         + paint("%.0f" % uh, RED if hot else BLACK)
+                         + (paint(u_str, RED) if hot else u_str)
                          + paint("/%.0f" % lh, GRAY))
         pack_cells(sec_budget, cells, width, gap=2, indent="  ")
 
@@ -984,34 +1065,31 @@ def render(nodes, running, my, pending, cpus, budget, width):
 
 
 def fmt_dur(secs):
-    """Compact elapsed time: 47m, 3h12m, 2d3h."""
     if secs is None:
         return "?"
-    # fully yellow, units included: they roll over as the job runs
     m = int(secs // 60)
     if m < 60:
-        return paint("%dm" % m, BLACK)
+        return "%dm" % m
     h, m = divmod(m, 60)
     if h < 24:
-        return paint("%dh%02dm" % (h, m), BLACK)
+        return "%dh%02dm" % (h, m)
     d, h = divmod(h, 24)
-    return paint("%dd%02dh" % (d, h), BLACK)
+    return "%dd%02dh" % (d, h)
 
 
 def fmt_eta(dt, now):
-    """How long until the job starts, to the minute; the clock time is noise."""
     if dt is None:
         return paint("—", GRAY)
     m = int((dt - now).total_seconds() // 60)
     if m < 0:
-        return paint("now", BLACK)
+        return "now"
     if m < 60:
-        return paint("%dm" % m, BLACK)
+        return "%dm" % m
     h, m = divmod(m, 60)
     if h < 24:
-        return paint("%dh%02dm" % (h, m), BLACK)
+        return "%dh%02dm" % (h, m)
     d, h = divmod(h, 24)
-    return paint("%dd%02dh%02dm" % (d, h, m), BLACK)
+    return "%dd%02dh%02dm" % (d, h, m)
 
 
 def build(no_live):
@@ -1058,6 +1136,7 @@ def run_remote(argv, capture=False):
         "MARLOWETOP_REMOTE=1",
         "COLUMNS=%d" % term_width(),
         "FORCE_COLOR=1" if USE_COLOR else "NO_COLOR=1",
+        "TOP_THEME=%s" % THEME,
     ]
     args_str = (" " + " ".join(shlex.quote(a) for a in argv)) if argv else ""
     remote = "%s exec python3 -%s" % (" ".join(parts), args_str)
@@ -1077,6 +1156,9 @@ def main():
     ap.add_argument("-n", "--no-live", action="store_true",
                     help="skip per-job srun probes (SLURM allocation view only, fast)")
     args = ap.parse_args()
+
+    if USE_COLOR:
+        init_palette(detect_theme())
 
     if not os.path.isdir("/marlowe"):
         if os.environ.get("MARLOWETOP_REMOTE"):
