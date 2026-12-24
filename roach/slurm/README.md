@@ -196,23 +196,10 @@ all.
 ## Clusters
 
 `roach.slurm.clusters.<name>` is everything roach knows about one cluster: a
-`Cluster` (the site file, the preemption grace, the submit host) and the
-`Resources` presets that are usable there. Everything outside that package is
-any-slurm. Supported:
-
-| module | cluster |
-| --- | --- |
-| `roach.slurm.clusters.ilc` | ILC: partition `il`, qos `il-interactive` / `il` / `il-lo` |
-| `roach.slurm.clusters.marlowe` | Marlowe: partitions `preempt` / `batch`, over `ssh marlowe` |
-
-A site file (`<name>.site.sh`) is declarations only -- where the node's home
-is, where the shared store is, where slurm lives, where a job's scratch goes --
-and `roach/slurm/node.sh` acts on them the same way on every cluster: the
-home exists, `~/scratch` links to the shared store, a pinned pixi is in
-`~/.pixi`, the tokens in `secrets_dir` are exported, `TMPDIR` is set. Roach
-assumes nothing else about the home: a dotfiles checkout, global tools, a
-shell are the user's login's business and are never read by a job. Adding a
-cluster is a site file and a module of presets.
+`Cluster` (the site file, the preemption grace, the submit host), the
+`Resources` presets usable there, and cluster-specific CLI tools (`ilctop`,
+`marlowetop`, Marlowe hold pool). Everything outside that package is
+any-slurm. **[clusters/README.md](clusters/README.md)**.
 
 A project's own environment -- a build cache, a limit its runs need -- is not
 the cluster's business: pass it as `job_env`, a shell file sourced after the
