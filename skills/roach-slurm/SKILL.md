@@ -77,17 +77,22 @@ Marlowe with `cluster=MARLOWE, resources=H100`, and to AWS with
   already hold, apply the cluster's budget, and write today's answer into the
   file.
 
-### Iterating: hold the allocation
+### Holds
 
-When a run is being debugged -- it hung, it was cancelled, the next attempt
-is minutes away -- do not queue every attempt as a job: `hold(resources,
-cluster=..., name=..., log_root=...)` queues a job that takes the node and
-sleeps, and once it is running every `submit(..., inside=<its id>)` starts
-at once as a step of it. Same script, same logs (`<run_id>_<holder>.out`),
-no requeue (a step dies with the holder). The holder is charged whether or
-not a step runs in it: `scancel` it the moment an attempt trains correctly,
-and submit the real run as a job of its own. On a metered cluster the human
-decides to hold, as for any other placement.
+`hold(resources, cluster=..., name=..., log_root=...)` queues a job that takes
+the allocation and sleeps, and once it is running every
+`submit(..., inside=<its id>)` starts at once as a step of it. Same script,
+same logs (`<run_id>_<holder>.out`), no requeue (a step dies with the holder).
+
+- **On ILC's `il` QOS, always use a 7-day hold** — never submit jobs directly
+  to `il`, and keep real runs inside the hold rather than cancelling it to
+  re-queue (see [clusters/ilc.md](clusters/ilc.md)).
+- **Elsewhere (including metered clusters)**, use holds while iterating on a
+  broken run when the next attempt is minutes away: the holder is charged
+  whether or not a step runs in it, so `scancel` it once an attempt trains
+  correctly (or set `idle_exit_secs=`) and submit the real run as a job of its
+  own. On a metered cluster the human decides to hold, as for any other
+  placement.
 
 Swapping or stopping a step cleanly: the ranks' step is the one with
 `Tasks=<gpus>` in `scontrol show step <holder>.<n>` (the script's step has

@@ -119,6 +119,37 @@ Two other things that *are* reasons to place a job somewhere else:
   have on `il-lo`. A job found pending behind your own full cap while the
   uncapped tier has room is a move to undo, not to wait out.
 
+### Always access the `il` queue via a hold
+
+**Never submit a job directly to `qos="il"` — always take a 7-day `hold()`
+first and run jobs against it with `submit(..., inside=<hold_id>)`.**
+
+```python
+from roach.slurm import hold
+from roach.slurm.clusters.ilc import AMPERE, ILC
+
+hold_id = hold(AMPERE, cluster=ILC, name="...",
+               log_root="~/scratch/<repo>/<expt>/slurm-logs")
+```
+
+`il` is non-preemptible and heavily contended: letting a job end and release
+its slot sends you back to the end of a multi-hour queue and loses the
+node-local state (clones, prepared stream chunks, page cache) you already built
+there. Holding the allocation for `il`'s full 7-day wall clock lets you launch,
+debug, chain follow-ups, and run evals immediately as steps without re-queueing.
+
+- **Reuse an existing running `il` hold** of yours before queueing a new one;
+  holds count toward `il`'s 10-GPU cap (≤2 `b200`), running and pending
+  together.
+- **Wait until the hold is `RUNNING`** before calling
+  `submit(..., inside=<hold_id>)` (`srun --jobid` fails against a pending job).
+- **Steps do not requeue on wall clock.** A step dies with its holder, so stop
+  it cleanly (`pkill -USR1 -f roach.slurm.run`, see [SKILL.md](../SKILL.md#holds))
+  a few minutes before the 7-day limit to flush a fresh checkpoint, and queue
+  the next hold ahead of time if work continues past 7 days.
+- **Release idle holds** when the experiment is done (`scancel`, or pass
+  `idle_exit_secs=` on `hold()` so it releases automatically once idle).
+
 ### A reservation is il-lo only
 
 A node reserved for you is yours whatever tier the job asks for: nobody else
