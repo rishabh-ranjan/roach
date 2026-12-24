@@ -212,11 +212,13 @@ def test_a_remote_cluster_is_reached_over_ssh_in_batch_mode(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setenv("SLURM_JOB_ID", "1")
+    monkeypatch.setenv("SLURM_CONF", "/etc/slurm.conf")
     assert on_cluster(MARLOWE, "sbatch x") == "Submitted batch job 7\n"
     assert seen["cmd"][:3] == ["ssh", "-o", "BatchMode=yes"]
     assert seen["cmd"][3] == "marlowe"
     assert seen["cmd"][4] == "sbatch x"
     assert "SLURM_JOB_ID" not in seen["env"]
+    assert seen["env"]["SLURM_CONF"] == "/etc/slurm.conf"
     assert on_cluster(ILC, "true") == "Submitted batch job 7\n"
     assert seen["cmd"] == ["bash", "-c", "true"]
 

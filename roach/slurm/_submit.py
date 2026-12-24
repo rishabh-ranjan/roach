@@ -78,9 +78,13 @@ def on_cluster(cluster: Cluster, script: str, stdin: str | None = None) -> str:
     """Run a shell snippet where the cluster's slurm commands work and return
     its stdout: here when the cluster has no `submit_host`, else over ssh.
     Nothing from this process's SLURM_*/SBATCH_* reaches it: submitting from
-    inside an allocation would otherwise impose that job's shape."""
+    inside an allocation would otherwise impose that job's shape. SLURM_CONF
+    stays: it is not job state but how slurm's commands find the controller,
+    and where no login profile sets it (cron) they find nothing without it."""
     env = {
-        k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "SBATCH_"))
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SLURM_", "SBATCH_")) or k == "SLURM_CONF"
     }
     if cluster.submit_host is None:
         cmd = ["bash", "-c", script]

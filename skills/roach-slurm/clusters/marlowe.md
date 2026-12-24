@@ -89,3 +89,21 @@ cpus_per_task=14, exclusive=False)`; the partition's default memory is then
 13000M per cpu. `TaskPlugin=task/cgroup`, so `nproc` in a task is its
 `cpus_per_task`. `ulimit -l` is unlimited by default. Internet works from
 compute nodes.
+
+## Hold pool
+
+If the human runs the hold pool (`roach.slurm.clusters.marlowe.pool`, from
+cron on a login node), an idle running hold is the fastest way onto Marlowe.
+The commands run locally and go over ssh themselves:
+
+```
+pixi run marlowe-holds --plain               # every hold, running and waiting, with what is busy
+id=$(pixi run marlowe-holds pick 8gpu)        # claims an idle one; exit 1 if none
+```
+
+then `submit(..., inside=$id)` with resources no larger than the hold's
+(`8gpu`: 8 GPUs, 96 cpus, 1600G, shareable; `1gpu`: 1 GPU, 14 cpus). The
+`preempt` kinds are requeue-prone like any `preempt` job; `batch8` is
+billed. Holds that are busy, claimed by another session, or waiting are not
+yours to use; the kinds, caps and schedule are the human's, so do not
+submit, release or re-cap pool holds without being asked.

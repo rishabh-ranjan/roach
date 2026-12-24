@@ -52,6 +52,31 @@ utilisation of your own jobs (plus GPU-hour budget on Marlowe). `-w` refreshes;
 `ilctop --json` prints the same data as records, for scripts and agents.
 Installed with the package: `pixi run ilctop`, `pixi run marlowetop`.
 
+## marlowe hold pool
+
+`marlowe-pool` keeps [holds](roach/slurm/README.md#holding-an-allocation-while-iterating)
+queued on Marlowe, so a GPU is often already allocated when work arrives;
+`marlowe-holds` shows them and hands one out. The kinds -- one GPU on
+`preempt`, a node's GPUs on `preempt` as capped job arrays, a daily node on
+`batch` billed to the allocation -- and their caps are in
+[`roach/slurm/clusters/marlowe/pool.py`](roach/slurm/clusters/marlowe/pool.py).
+Set up once, on a Marlowe login node, from an environment with roach:
+
+```bash
+pixi run marlowe-pool cron      # every 5 min on this login node; --remove to stop
+```
+
+Then from anywhere `ssh marlowe` works:
+
+```bash
+pixi run marlowe-holds          # live: e restarts an idle hold's clock, t releases one
+pixi run marlowe-holds --plain  # one snapshot; --json for scripts and agents
+id=$(pixi run marlowe-holds pick 8gpu)   # claim an idle running hold
+```
+
+and `submit(..., inside=id)`. The tick logs to `~/scratch/marlowe-pool/cron.log`
+on Marlowe, each hold to `~/scratch/marlowe-pool/logs/`.
+
 ## skills
 
 The repository ships [agent skills](skills): `roach-slurm` for driving
