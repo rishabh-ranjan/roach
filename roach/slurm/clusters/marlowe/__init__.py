@@ -10,6 +10,9 @@ home, where pixi's env-build lock does not serialize, so ranks racing the
 first `pixi run` at a fresh clone die on a half-built environment
 ("Failed to update PyPI packages"). The prepare step builds it once.
 n26 lacks libnvJitLink.so.13 (torch import fails there); exclude it.
+
+`pool` keeps standing holds queued from cron on a login node; `holds`
+(`marlowe-holds`) shows them and hands one out.
 """
 
 from pathlib import Path
