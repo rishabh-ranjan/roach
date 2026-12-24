@@ -20,7 +20,7 @@ run the same way -- `ssh marlowe squeue -u ranjanr`, `ssh marlowe marlowetop`
 shells). `$M` below is `ssh -o BatchMode=yes marlowe`. The host is
 Duo-gated; ssh works non-interactively only through the ControlMaster in
 `~/.ssh/config`. Check `ssh -O check marlowe` first: if there is no master,
-ask the human to run `! ssh marlowe true` once and continue. Never retry a
+ask the human to run `ssh marlowe true` once and continue. Never retry a
 hanging ssh.
 
 ## Nodes and storage

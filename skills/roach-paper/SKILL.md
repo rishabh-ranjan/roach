@@ -57,8 +57,8 @@ pinned; math is STIX. Do not substitute Helvetica or Arial.
   text-on-fill pair in the generator and fail the build when one drops below
   the bar, rather than judging it by eye.
 
-**Look at it.** After every change, regenerate the figure and read the PDF
-itself (the Read tool renders it). Check: no overlapping or clipped text,
+**Look at it.** After every change, regenerate the figure and inspect the
+rendered PDF itself. Check: no overlapping or clipped text,
 fonts are Inter, sizes are on the scale, `PRIMARY` is only on our method, and
 the page width is the slot width (`width_in * 72` pt). A figure that was not
 looked at is not done. Save PDF, never PNG, for anything LaTeX includes.

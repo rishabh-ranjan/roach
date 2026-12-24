@@ -1,5 +1,5 @@
 #!/bin/bash
-# Watch an Overleaf clone for \cc{} comments and exit as soon as one settles.
+# Watch an Overleaf clone for \ai{} comments and exit as soon as one settles.
 #
 # Pacing: one cheap ls-remote probe every couple of seconds asks whether
 # anything changed; only a change costs a real fetch. There is no slow tier,
@@ -14,16 +14,16 @@
 # pushed. Latency is what matters here, not doing the work exactly once.
 set -uo pipefail
 
-PROBE=${CLAUDE_WATCH_PROBE:-2}    # seconds between probes
-EASE=${CLAUDE_WATCH_EASE:-8}      # seconds between probes once the budget is spent
-SETTLE=${CLAUDE_WATCH_SETTLE:-0}  # extra seconds a comment must hold still first
-BUDGET=${CLAUDE_WATCH_BUDGET:-1500} # most requests to Overleaf per rolling hour
+PROBE=${OVERLEAF_WATCH_PROBE:-2}    # seconds between probes
+EASE=${OVERLEAF_WATCH_EASE:-8}      # seconds between probes once the budget is spent
+SETTLE=${OVERLEAF_WATCH_SETTLE:-0}  # extra seconds a comment must hold still first
+BUDGET=${OVERLEAF_WATCH_BUDGET:-1500} # most requests to Overleaf per rolling hour
 
 git_dir=$(git rev-parse --absolute-git-dir) || exit 1
-seen_file=$git_dir/claude-watch.seen
-lock_file=$git_dir/claude-watch.lock
-beat_file=$git_dir/claude-watch.beat
-rate_file=$git_dir/claude-watch.rate
+seen_file=$git_dir/overleaf-watch.seen
+lock_file=$git_dir/overleaf-watch.lock
+beat_file=$git_dir/overleaf-watch.beat
+rate_file=$git_dir/overleaf-watch.rate
 touch "$seen_file"
 
 upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || {
@@ -63,15 +63,15 @@ for attempt in 1 2 3; do
     fi
     age=$(( $(date +%s) - ${when:-0} ))
     if (( age <= 6 * PROBE + 10 )) && [[ ${sum:-} == "$self_sum" ]]; then
-        echo "another claude-watch (pid $holder) is polling this repo on this same script, last poll ${age}s ago; not starting a second one."
+        echo "another overleaf-watch (pid $holder) is polling this repo on this same script, last poll ${age}s ago; not starting a second one."
         exit 0
     fi
     if [[ -z ${sum:-} ]]; then
-        echo "taking over from claude-watch pid $holder: it leaves no heartbeat, so it predates this script."
+        echo "taking over from overleaf-watch pid $holder: it leaves no heartbeat, so it predates this script."
     elif [[ ${sum:-} != "$self_sum" ]]; then
-        echo "taking over from claude-watch pid $holder: it is running a script that has since changed."
+        echo "taking over from overleaf-watch pid $holder: it is running a script that has since changed."
     else
-        echo "taking over from claude-watch pid $holder: its last poll was ${age}s ago, past $((6 * PROBE + 10))s."
+        echo "taking over from overleaf-watch pid $holder: its last poll was ${age}s ago, past $((6 * PROBE + 10))s."
     fi
     # SIGCONT too: a stopped holder would never act on the TERM, and it keeps
     # the lock until it actually exits.
@@ -85,8 +85,8 @@ for attempt in 1 2 3; do
     : >"$beat_file"
 done
 if ! flock -n 9 && ! flock -w 5 9; then
-    echo "could not take the claude-watch lock; something is still holding it."
-    echo "FIRST start this watcher again (Bash, run_in_background: bash $0), THEN tell the human."
+    echo "could not take the overleaf-watch lock; something is still holding it."
+    echo "FIRST start this watcher again in the background (bash $0), THEN tell the human."
     exit 1
 fi
 beat
@@ -106,13 +106,13 @@ extract() {
 import re, sys
 f = sys.argv[1]
 s = sys.stdin.read()
-for m in re.finditer(r"\\cc(?![A-Za-z])", s):
+for m in re.finditer(r"\\ai(?![A-Za-z])", s):
     i = m.end()
     while i < len(s) and s[i] == " ":
         i += 1
     if i >= len(s) or s[i] != "{":
         continue
-    # \cc{...}: the comment is the balanced group.
+    # \ai{...}: the comment is the balanced group.
     i += 1
     start, depth = i, 1
     while i < len(s) and depth:
@@ -137,7 +137,7 @@ blame_author() {
         sed -n 's/^author //p' | head -1
 }
 
-# Report anything new and stop; the exit is what wakes Claude.
+# Report anything new and stop; the exit is what wakes the agent.
 report_if_new() {
     (( $(date +%s) - changed_at < SETTLE )) && return
     local new="" file line body
@@ -154,7 +154,7 @@ report_if_new() {
     printf '%s' "$new"
     echo "Your clone is already fetched: merge with 'git merge --ff-only @{u}', not 'git pull', which would spend another request."
     echo "This fired the moment the comment was well-formed, so the author may still be typing: before you push, check the comment still reads as above."
-    echo "Nothing is watching now. Address the comments, push, and start this watcher again (Bash, run_in_background: bash $0) before your turn ends."
+    echo "Nothing is watching now. Address the comments, push, and start this watcher again in the background (bash $0) before your turn ends."
     exit 0
 }
 
@@ -168,7 +168,7 @@ while true; do
     report_if_new
     if [[ $(sha1sum "$0" | cut -d' ' -f1) != "$self_sum" ]]; then
         echo "this watcher script changed on disk; the running copy is out of date."
-        echo "FIRST start this watcher again (Bash, run_in_background: bash $0), THEN carry on."
+        echo "FIRST start this watcher again in the background (bash $0), THEN carry on."
         exit 0
     fi
 

@@ -1,6 +1,6 @@
 ---
 name: roach-overleaf
-description: Habits for editing a paper in a local clone of an Overleaf project (origin is git.overleaf.com) — pull before editing, build, commit and push after each change, and a watcher that picks up `\cc{}` comments as collaborators leave them. Use before and after any edit to the paper sources of such a clone, and whenever syncing with Overleaf comes up.
+description: Habits for editing a paper in a local clone of an Overleaf project (origin is git.overleaf.com) — pull before editing, build, commit and push after each change, and a watcher that picks up `\ai{}` comments as collaborators leave them. Use before and after any edit to the paper sources of such a clone, and whenever syncing with Overleaf comes up.
 ---
 
 # roach overleaf
@@ -36,7 +36,7 @@ keys differing only in case, which aborts bibtex for the whole document.
   it as a problem.
 - A conflict keeps both people's intent. A collaborator's prose is never
   dropped; where the edits disagree on content, theirs stays in the text and
-  yours goes in a `\claude{}` note.
+  yours goes in an `\aireply{}` note.
 - Conflicts on the paragraph you are editing are normal while a collaborator
   types in it. Resolve by taking their side wholesale and re-applying your one
   edit on top, rather than hand-merging:
@@ -55,7 +55,7 @@ keys differing only in case, which aborts bibtex for the whole document.
 **Nobody reads your chat replies.** The paper is the only channel, and it is a
 channel you use almost never.
 
-A `\claude{}` note answers one thing only: a `\cc{}` ask you could not carry
+An `\aireply{}` note answers one thing only: an `\ai{}` ask you could not carry
 out as written. Nothing else earns a note. Not a fix, not a caveat you can live
 with, not anything you already did.
 
@@ -63,8 +63,8 @@ It opens with `@` and the name of whoever left that ask, since it is a reply to
 them, then **a few words**. Not a sentence, not an explanation, not an apology:
 
 ```latex
-\claude{@liana 0.990 not lossless}
-\claude{@rishabh no cite for data agents}
+\aireply{@liana 0.990 not lossless}
+\aireply{@rishabh no cite for data agents}
 ```
 
 The watcher names the author of each comment it reports.
@@ -80,7 +80,8 @@ If the project has no such macro, add one beside the authors' own comment macros
 (`\liana{}`, `\rishabh{}`), honoring whatever switch hides them at submission:
 
 ```latex
-\providecommand{\claude}[1]{{\color{orange}{/* claude: #1 */}}}
+\providecommand{\aireply}[1]{{\color{orange}{/* ai: #1 */}}}   % comments on
+\providecommand{\aireply}[1]{}                                 % comments off
 ```
 
 ## Editing collaborators' text
@@ -100,9 +101,9 @@ implements the request.
 
 - If a change forces edits elsewhere (renamed notation, a removed label, the
   appendix), keep those minimal too.
-- Every word you add or change in the paper shows in Claude's color, whether
-  it answers a `\cc{}` comment or a request made in chat. Wrap it in
-  `\claudefix{}`, which renders orange while comments are on and as plain text
+- Every word you add or change in the paper shows in the agent's color, whether
+  it answers an `\ai{}` comment or a request made in chat. Wrap it in
+  `\aifix{}`, which renders orange while comments are on and as plain text
   when they are off, so nothing needs stripping at submission. The authors
   accept an edit by unwrapping it. Wrap only your own words, never theirs:
   the changed phrase, a new sentence or a new paragraph, one wrapper per
@@ -111,12 +112,12 @@ implements the request.
   `\label`, `\cite` key, `\includegraphics` path or environment name, nor around
   `\begin`/`\end`. For a new figure, table or section, wrap its caption and
   prose. A pure deletion has nothing to color; the diff says it. If the
-  project lacks the macro, add it beside `\claude{}`, on both sides of the
+  project lacks the macro, add it beside `\aireply{}`, on both sides of the
   comments switch:
 
   ```latex
-  \providecommand{\claudefix}[1]{{\color{orange}#1}}   % comments on
-  \providecommand{\claudefix}[1]{#1}                  % comments off
+  \providecommand{\aifix}[1]{{\color{orange}#1}}   % comments on
+  \providecommand{\aifix}[1]{#1}                   % comments off
   ```
 
 - Numbers in the text are checked against the run data, never against other
@@ -124,31 +125,31 @@ implements the request.
   scripts read (`gen/`). If the prose is wrong, correct the number; if what is
   wrong is the claim around it, reply to the asker in a few words.
 
-## `\cc{}` comments
+## `\ai{}` comments
 
-Requests arrive in the `\cc{}` macro, e.g. `\cc{remove enumerate}`. If the
+Requests arrive in the `\ai{}` macro, e.g. `\ai{remove enumerate}`. If the
 project lacks it, add it beside the authors' own comment macros, on both sides
 of whatever switch hides comments at submission:
 
 ```latex
-\newcommand{\cc}[1]{\textcolor{orange}{(\textbf{cc:} #1)}}   % comments on
-\newcommand{\cc}[1]{}                                       % comments off
+\newcommand{\ai}[1]{\textcolor{orange}{(\textbf{ai:} #1)}}   % comments on
+\newcommand{\ai}[1]{}                                          % comments off
 ```
 
 Only when the human explicitly asks to watch for comments, start the watcher
-(`scripts/claude-watch.sh`, relative to this skill's directory) in the
+(`scripts/overleaf-watch.sh`, relative to this skill's directory) in the
 background from the repo root. Never start it unasked, and not merely because
 this skill loaded:
 
 ```bash
-bash "<skill-dir>/scripts/claude-watch.sh"
+bash "<skill-dir>/scripts/overleaf-watch.sh"
 ```
 
 It polls until there is something to say, never touching the working tree, then
 prints one `NEW <file>:<line> by <author>: <comment>` line per comment it has
 not reported before and exits. The author is who to address in a reply. Its exit
 is what wakes you, and its last lines tell you what to do next. It remembers what
-it reported in `.git/claude-watch.seen`, so a comment you left in place does not
+it reported in `.git/overleaf-watch.seen`, so a comment you left in place does not
 fire again.
 
 It aims to reach you within a couple of seconds of the keystroke that closes the
@@ -180,8 +181,9 @@ comment:
   sync, so the watcher also backs off to 15 minutes when it sees
   `Rate-limit exceeded` or `no git access`. Never poll beside it, and never add
   your own `git fetch` or `git pull` loop.
-- `CLAUDE_WATCH_PROBE`, `EASE`, `SETTLE` and `BUDGET` change the numbers. A
-  positional argument is not a poll interval.
+- `OVERLEAF_WATCH_PROBE`, `OVERLEAF_WATCH_EASE`, `OVERLEAF_WATCH_SETTLE` and
+  `OVERLEAF_WATCH_BUDGET` change the numbers. A positional argument is not a
+  poll interval.
 - A comment is tracked by its file and text, not its line, so a paragraph added
   above one does not make it look new, while an edit to the comment itself is
   correctly a new one.
@@ -191,7 +193,7 @@ comment:
   instance takes the lock from a holder that has stopped polling or is running
   an older copy. Do not run a second watcher yourself.
 - Starting it is therefore always safe, and its answer is worth reading. Only
-  `another claude-watch (pid N) is polling this repo on this same script` means
+  `another overleaf-watch (pid N) is polling this repo on this same script` means
   one is genuinely live; anything else is it taking over or saying why it could
   not.
 
