@@ -7,7 +7,7 @@ Three vertically-compact sections:
                   .   free          x   node unavailable (drain/down)
                   <c> in use; <c> is a letter identifying the owning user
                The glyph COLOUR encodes the holding job's PARTITION:
-                  red = hero   cyan = batch   magenta = preempt
+                  red = hero   cyan = batch   green = preempt
                Italic glyphs are exclusive (whole-node) allocations. Your own
                glyph is upper-case and bold. Nodes are packed into columns to
                keep the map short.
@@ -103,7 +103,7 @@ COL_GAP_MIN = 5              # spaces the name column must leave between cells
 QOS_FG = {
     "hero": (RED,),
     "batch": (CYAN,),
-    "preempt": (MAGENTA,),   # lowest priority, and the first thing preempted
+    "preempt": (GREEN,),
 }
 QOS_DEFAULT_FG = (BLACK,)
 # every node is 8 x H100; the gres carries no type, so "h100" is assumed
