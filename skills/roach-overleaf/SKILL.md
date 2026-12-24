@@ -135,12 +135,13 @@ of whatever switch hides comments at submission:
 \newcommand{\cc}[1]{}                                       % comments off
 ```
 
-Only when the human explicitly asks to watch for comments, start the watcher as
-a Bash command with `run_in_background`, from the repo root. Never start it
-unasked, and not merely because this skill loaded:
+Only when the human explicitly asks to watch for comments, start the watcher
+(`scripts/claude-watch.sh`, relative to this skill's directory) in the
+background from the repo root. Never start it unasked, and not merely because
+this skill loaded:
 
 ```bash
-bash .claude/skills/roach-overleaf/scripts/claude-watch.sh
+bash "<skill-dir>/scripts/claude-watch.sh"
 ```
 
 It polls until there is something to say, never touching the working tree, then

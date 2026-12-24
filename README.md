@@ -23,11 +23,11 @@ latest commit:
 roach = { git = "https://github.com/rishabh-ranjan/roach" }
 ```
 
-Then, if you want them, link the [Claude Code skills](#claude-code-skills)
-into your clone:
+To install the [agent skills](#skills) with the
+[`skills`](https://skills.sh) CLI:
 
 ```bash
-pixi run python -m roach.skill
+skills add rishabh-ranjan/roach
 ```
 
 For development:
@@ -52,36 +52,21 @@ utilisation of your own jobs (plus GPU-hour budget on Marlowe). `-w` refreshes;
 `ilctop --json` prints the same data as records, for scripts and agents.
 Installed with the package: `pixi run ilctop`, `pixi run marlowetop`.
 
-## claude code skills
+## skills
 
-The package ships [Claude Code skills](roach/skill): `roach-slurm` for driving
+The repository ships [agent skills](skills): `roach-slurm` for driving
 `roach.slurm`, `roach-paper` for making figures and tables with
 `roach.paper`, and `roach-overleaf` for the pull-build-push habit in a clone of
-an Overleaf project. Nothing installs them for you: each person
-links them into their own clone, by hand, if they want Claude to use them
-there. They are never installed globally, so each clone's skills match its own
-`roach`, and never committed, so a collaborator who has not asked for them
-does not get them:
+an Overleaf project.
+
+Install and update them with [`skills`](https://skills.sh) (or `npx skills`):
 
 ```bash
-pixi run python -m roach.skill
+skills add rishabh-ranjan/roach                  # all skills
+skills add rishabh-ranjan/roach -s roach-slurm   # one skill
+skills check
+skills update
 ```
-
-```
-.claude/skills/roach-slurm -> ../../.pixi/envs/default/lib/python3.12/site-packages/roach/skill/roach-slurm
-```
-
-Keep `.claude/` in the project's `.gitignore`. The links point at the
-installed package rather than copying it: bumping `roach` in the environment
-updates the skills, with nothing to re-run. Re-run the command only when the
-link path itself changes -- a new python minor version, a renamed
-environment, or a `roach` release that adds, renames or removes a skill.
-
-Re-running reconciles: it adds missing links and removes stale ones. A link is
-roach's if its target runs through `roach/skill/`; anything else in
-`.claude/skills/` is left alone, and a real directory in a skill's place is
-skipped. The project is the nearest parent of the working directory with a
-`pyproject.toml`, `pixi.toml` or `.git`; pass a directory to override.
 
 ## roach paper
 
