@@ -87,6 +87,10 @@ same logs (`<run_id>_<holder>.out`), no requeue (a step dies with the holder).
 - **On ILC's `il` QOS, always use a 7-day hold** — never submit jobs directly
   to `il`, and keep real runs inside the hold rather than cancelling it to
   re-queue (see [clusters/ilc.md](clusters/ilc.md)).
+- **On Marlowe**, install and use the standing `preempt` hold pool
+  (`pixi run marlowe-pool install`, then `marlowe-holds pick`) so holds accrue
+  queue age in the background; never queue `batch8` (`--with-batch`) without
+  explicit human authorization (see [clusters/marlowe.md](clusters/marlowe.md)).
 - **Elsewhere (including metered clusters)**, use holds while iterating on a
   broken run when the next attempt is minutes away: the holder is charged
   whether or not a step runs in it, so `scancel` it once an attempt trains

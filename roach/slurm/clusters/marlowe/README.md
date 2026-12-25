@@ -11,13 +11,17 @@ with site declarations in [`marlowe.site.sh`](marlowe.site.sh). See also
 `marlowe-pool` keeps [holds](../../README.md#holding-an-allocation-while-iterating)
 queued on Marlowe, so a GPU is often already allocated when work arrives;
 `marlowe-holds` ([`holds.py`](holds.py)) shows them and hands one out. The
-kinds -- one GPU on `preempt`, a node's GPUs on `preempt` as capped job arrays,
-a daily node on `batch` billed to the allocation -- and their caps are in
-[`pool.py`](pool.py). Set up once, on a Marlowe login node, from an environment
-with roach:
+kinds -- one GPU on `preempt` (`1gpu`), a node's GPUs on `preempt` as capped
+job arrays (`8gpu`), and an opt-in daily node on `batch` billed to the
+allocation (`batch8`) -- and their caps are in [`pool.py`](pool.py).
+
+Install (or update) from anywhere `ssh marlowe` works, or directly on a Marlowe
+login node:
 
 ```bash
-pixi run marlowe-pool cron      # every 5 min on this login node; --remove to stop
+pixi run marlowe-pool install              # clones/updates roach in ~/scratch/marlowe-pool/roach, installs 5-min preempt cron (1gpu, 8gpu), runs initial tick
+pixi run marlowe-pool install --with-batch # also queues metered batch8 holds (only on explicit request)
+pixi run marlowe-pool install --remove     # stop the pool cron
 ```
 
 Then from anywhere `ssh marlowe` works:

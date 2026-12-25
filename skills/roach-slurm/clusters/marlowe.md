@@ -92,18 +92,43 @@ compute nodes.
 
 ## Hold pool
 
-If the human runs the hold pool (`roach.slurm.clusters.marlowe.pool`, from
-cron on a login node), an idle running hold is the fastest way onto Marlowe.
-The commands run locally and go over ssh themselves:
+Marlowe's `preempt` priority is almost purely queue age (`PriorityWeightAge =
+10M` over 7 days), so a standing hold pool (`roach.slurm.clusters.marlowe.pool`,
+run every 5 minutes from cron on a login node) is how jobs get onto `preempt`
+without waiting days every time.
+
+**Whenever working on Marlowe, install (or verify) the standing `preempt` hold
+pool first.** Check `pixi run marlowe-holds --plain`; if there is no `last
+cron:` line, the timestamp is stale (>10 min old, e.g. after a login-node
+reboot), or the pool has not been set up yet, run:
 
 ```
-pixi run marlowe-holds --plain               # every hold, running and waiting, with what is busy
-id=$(pixi run marlowe-holds pick 8gpu)        # claims an idle one; exit 1 if none
+pixi run marlowe-pool install                # idempotent: installs/updates roach on Marlowe, sets up 5-min cron for preempt (1gpu, 8gpu), runs initial tick
+```
+
+The command runs locally over `ssh marlowe` (check `ssh -O check marlowe`
+first), clones/updates `roach` under `~/scratch/marlowe-pool/roach` on Marlowe,
+installs the crontab on the login node (removing any stale entry on another
+login node), and runs an immediate tick so holds start aging right away.
+
+**`batch8` is billed to the metered `batch` allocation and is NOT queued by
+default.** Never pass `--with-batch` (and never run `marlowe-pool submit
+batch8`) unless the human explicitly asks to queue the `batch8` pool:
+
+```
+pixi run marlowe-pool install --with-batch   # ONLY on explicit human request (metered batch8)
+pixi run marlowe-pool install --remove       # stop the pool cron
+```
+
+To inspect and claim a running hold (all commands run locally over `ssh marlowe`):
+
+```
+pixi run marlowe-holds --plain               # every hold, running and waiting, with what is busy and last cron tick
+id=$(pixi run marlowe-holds pick 8gpu)       # claims an idle one; exit 1 if none
 ```
 
 then `submit(..., inside=$id)` with resources no larger than the hold's
 (`8gpu`: 8 GPUs, 96 cpus, 1600G, shareable; `1gpu`: 1 GPU, 14 cpus). The
 `preempt` kinds are requeue-prone like any `preempt` job; `batch8` is
 billed. Holds that are busy, claimed by another session, or waiting are not
-yours to use; the kinds, caps and schedule are the human's, so do not
-submit, release or re-cap pool holds without being asked.
+yours to use; do not manually release or re-cap pool holds without being asked.
