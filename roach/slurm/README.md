@@ -35,9 +35,12 @@ happened to export.
 
 1. **Refuses to submit** a dirty or unpushed tree, and records the commit.
 2. **Checks `args` against the target's signature** (names *and* types, via
-   beartype). A typo fails in a second instead of forty minutes into a job.
-3. Writes `args` as JSON next to the run's logs, mints a `run_id`, and hands
-   slurm a generated script -- on stdin, so nothing needs shared storage.
+   beartype, including recursively checking every field of any dataclass
+   argument and every element of containers). A typo or bad field type fails
+   in a second instead of forty minutes into a job.
+3. Writes `args` as JSON next to the run's logs (preserving dataclasses and
+   tuples across the JSON round-trip), mints a `run_id`, and hands slurm a
+   generated script -- on stdin, so nothing needs shared storage.
 4. In the job: brings the node up (`node.sh`, driven by the cluster's site
    file: the home, a pinned pixi, links into the shared store, tokens),
    sources the project's `job_env`, then

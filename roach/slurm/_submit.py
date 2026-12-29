@@ -7,23 +7,27 @@ Nothing here is site-specific: what is comes in as `cluster`, and paths,
 account and QOS are arguments.
 """
 
+import collections.abc
+import dataclasses
+import functools
 import inspect
 import json
 import os
 import subprocess
 import sys
 import time
+import types
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, get_type_hints
+from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 from beartype.door import die_if_unbearable
 
 import roach
-
 from roach.slurm.clusters import Cluster
+from roach.slurm.codec import encode_args
 from roach.slurm.resources import Resources
 from roach.slurm.target import resolve
 
@@ -97,16 +101,155 @@ def on_cluster(cluster: Cluster, script: str, stdin: str | None = None) -> str:
     return out.stdout
 
 
-def check_args(target: str, args: dict[str, Any]) -> None:
-    """Fail here rather than forty minutes into a job.
+def _cached_properties(cls: type) -> set[str]:
+    return {
+        name
+        for base in cls.__mro__
+        for name, attr in base.__dict__.items()
+        if isinstance(attr, functools.cached_property)
+    }
 
-    Missing and unknown arguments are caught by name; the values are checked
-    against the target's annotations by beartype, so a str where a list of ints
-    belongs is a submit-time error too.
-    """
+
+def _check_dataclass(value: Any, path: str, seen: set[int]) -> None:
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
+    try:
+        cls = type(value)
+        fields = dataclasses.fields(cls)
+        field_names = {f.name for f in fields}
+        if hasattr(value, "__dict__"):
+            extra = sorted(set(vars(value)) - field_names - _cached_properties(cls))
+            if extra:
+                raise TypeError(
+                    f"{path}): {cls.__qualname__} has unknown attribute(s): {', '.join(extra)}"
+                )
+        hints = get_type_hints(cls, include_extras=True)
+        for f in fields:
+            fpath = f"{path}.{f.name}"
+            if not hasattr(value, f.name):
+                raise TypeError(f"{fpath}): missing field on {cls.__qualname__}")
+            fval = getattr(value, f.name)
+            if f.name in hints:
+                _check_value(fval, hints[f.name], fpath, seen)
+            else:
+                _check_untyped(fval, fpath, seen)
+    finally:
+        seen.remove(obj_id)
+
+
+def _check_untyped(value: Any, path: str, seen: set[int]) -> None:
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        _check_dataclass(value, path, seen)
+        return
+    if not isinstance(value, (list, tuple, dict, set, frozenset)):
+        return
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
+    try:
+        if isinstance(value, (list, tuple)):
+            for i, item in enumerate(value):
+                _check_untyped(item, f"{path}[{i}]", seen)
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                _check_untyped(k, f"{path}.key({k!r})", seen)
+                _check_untyped(v, f"{path}[{k!r}]", seen)
+        else:
+            for item in value:
+                _check_untyped(item, f"{path}{{{item!r}}}", seen)
+    finally:
+        seen.remove(obj_id)
+
+
+def _check_value(value: Any, hint: Any, path: str, seen: set[int]) -> None:
+    try:
+        die_if_unbearable(value, hint)
+    except Exception as e:
+        raise TypeError(f"{path}=...): {e}") from None
+
+    origin = get_origin(hint)
+    args = get_args(hint)
+
+    if origin is Annotated:
+        _check_value(value, args[0], path, seen)
+        return
+
+    if origin is Union or origin is types.UnionType:
+        errors: list[TypeError] = []
+        for arm in args:
+            try:
+                _check_value(value, arm, path, seen)
+                return
+            except TypeError as e:
+                errors.append(e)
+        deep = [e for e in errors if not str(e).startswith(f"{path}=...):")]
+        raise (deep[0] if deep else errors[0])
+
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        _check_dataclass(value, path, seen)
+        return
+
+    if not isinstance(value, (list, tuple, dict, set, frozenset)):
+        return
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
+    try:
+        if (
+            isinstance(value, list)
+            and origin in (list, collections.abc.Sequence, collections.abc.MutableSequence)
+            and len(args) == 1
+        ):
+            for i, item in enumerate(value):
+                _check_value(item, args[0], f"{path}[{i}]", seen)
+            return
+
+        if isinstance(value, tuple) and origin in (tuple, collections.abc.Sequence) and args:
+            if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+                for i, item in enumerate(value):
+                    _check_value(item, args[0], f"{path}[{i}]", seen)
+                return
+            if origin is tuple:
+                for i, (item, elem_hint) in enumerate(zip(value, args)):
+                    _check_value(item, elem_hint, f"{path}[{i}]", seen)
+                return
+            if len(args) == 1:
+                for i, item in enumerate(value):
+                    _check_value(item, args[0], f"{path}[{i}]", seen)
+                return
+
+        if (
+            isinstance(value, dict)
+            and origin in (dict, collections.abc.Mapping, collections.abc.MutableMapping)
+            and len(args) == 2
+        ):
+            for k, v in value.items():
+                _check_value(k, args[0], f"{path}.key({k!r})", seen)
+                _check_value(v, args[1], f"{path}[{k!r}]", seen)
+            return
+
+        if (
+            isinstance(value, (set, frozenset))
+            and origin in (set, frozenset, collections.abc.Set, collections.abc.AbstractSet)
+            and len(args) == 1
+        ):
+            for item in value:
+                _check_value(item, args[0], f"{path}{{{item!r}}}", seen)
+            return
+    finally:
+        seen.remove(obj_id)
+
+    _check_untyped(value, path, seen)
+
+
+def check_args(target: str, args: dict[str, Any]) -> None:
     fn = resolve(target)
     sig = inspect.signature(fn)
-    hints = get_type_hints(fn)
+    hints = get_type_hints(fn, include_extras=True)
 
     unknown = sorted(set(args) - set(sig.parameters))
     if unknown:
@@ -119,11 +262,11 @@ def check_args(target: str, args: dict[str, Any]) -> None:
     if missing:
         raise TypeError(f"{target} is missing argument(s): {', '.join(missing)}")
     for name, value in args.items():
+        path = f"{target}({name}"
         if name in hints:
-            try:
-                die_if_unbearable(value, hints[name])
-            except Exception as e:
-                raise TypeError(f"{target}({name}=...): {e}") from None
+            _check_value(value, hints[name], path, set())
+        else:
+            _check_untyped(value, path, set())
 
 
 def preflight(root: Path | str | None = None) -> tuple[str, str, str]:
@@ -270,12 +413,13 @@ def submit(
     if "run_id" in inspect.signature(resolve(target)).parameters:
         args = {**args, "run_id": run_id}
     check_args(target, args)
+    payload = json.dumps(encode_args(args), indent=1, sort_keys=True) + "\n"
 
     args_path = f"{log_root}/{run_id}.args.json"
     on_cluster(
         cluster,
         f'mkdir -p "{log_root}" && cat > "{args_path}"',
-        stdin=json.dumps(args, indent=1, sort_keys=True) + "\n",
+        stdin=payload,
     )
 
     lock_path = ""

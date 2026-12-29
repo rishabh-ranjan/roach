@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from roach.slurm.codec import decode_args
 from roach.slurm.target import resolve
 
 
@@ -55,7 +56,7 @@ def _first_host() -> str:
 
 def main(argv: list[str]) -> None:
     target, args_path = argv[0], argv[1]
-    args = json.loads(Path(args_path).read_text())
+    args = decode_args(json.loads(Path(args_path).read_text()))
     set_torch_dist_env()
     resolve(target)(**args)
 

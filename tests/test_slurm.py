@@ -4,19 +4,26 @@ What is checked: what would go wrong silently or only on the compute node. A
 mistake sbatch or submit() rejects out loud is not tested here.
 """
 
+import dataclasses
+import functools
 import inspect
+import json
 import re
 import subprocess
 from importlib.resources import files
+from typing import Annotated
 
 import pytest
+from beartype.vale import Is
 
-from roach.slurm import Resources, timestamp
+from roach.slurm import Resources, check_args, timestamp
 from roach.slurm._submit import fill, home, launch, on_cluster
 from roach.slurm._submit import submit as submit_fn
 from roach.slurm.clusters.aws import AWS
 from roach.slurm.clusters.ilc import ILC
 from roach.slurm.clusters.marlowe import MARLOWE
+from roach.slurm.codec import decode_args, encode_args
+from roach.slurm.run import main as run_main
 
 
 def test_timestamp_has_no_characters_that_break_wandb_or_cargo():
@@ -236,3 +243,198 @@ def test_a_placeholder_inside_a_spliced_piece_is_filled_too():
     a single pass in dict order left it literal on the node."""
     out = fill("a @ENV@ c", {"@SECRETS_DIR@": "/s", "@ENV@": "cat @SECRETS_DIR@/github"})
     assert out == "a cat /s/github c"
+
+
+@dataclasses.dataclass
+class _LeafA:
+    x: int
+    tags: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _LeafB:
+    rate: float
+    grid: list[tuple[int, int]]
+
+
+@dataclasses.dataclass
+class _Parent:
+    items: tuple[_LeafA | _LeafB, ...]
+    opt: _LeafA | None
+    pos: Annotated[int, Is[lambda n: n > 0]]
+    derived: int = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.derived = len(self.items)
+
+    @functools.cached_property
+    def label(self) -> str:
+        return f"n={self.derived}"
+
+
+@dataclasses.dataclass(slots=True)
+class _Slotted:
+    n: int
+
+
+@dataclasses.dataclass
+class _WithInitVar:
+    x: int
+    scale: dataclasses.InitVar[int] = 1
+
+
+_RECEIVED: list[tuple] = []
+
+
+def _dc_target(cfg: _Parent, *, run_id: str) -> None:
+    _RECEIVED.append((cfg, run_id))
+
+
+def _untyped_target(cfg) -> None:
+    _RECEIVED.append((cfg,))
+
+
+def _list_target(xs: list[int], mixed: list[int] | list[str]) -> None:
+    _RECEIVED.append((xs, mixed))
+
+
+def _slotted_target(cfg: _Slotted) -> None:
+    _RECEIVED.append((cfg,))
+
+
+def _good_parent() -> _Parent:
+    return _Parent(
+        items=(_LeafA(x=1, tags=("a", "b")), _LeafB(rate=0.5, grid=[(1, 2), (3, 4)])),
+        opt=None,
+        pos=3,
+    )
+
+
+def test_check_args_validates_unchecked_dataclass_fields_recursively():
+    target = f"{__name__}:_dc_target"
+    good = _good_parent()
+    assert good.label == "n=2"
+    check_args(target, {"cfg": good, "run_id": "r1"})
+
+    bad_leaf = _Parent(
+        items=(_LeafA(x=1, tags=("a",)), _LeafB(rate="not-a-float", grid=[(1, 2)])),
+        opt=None,
+        pos=1,
+    )
+    with pytest.raises(TypeError, match=r"cfg\.items\[1\]\.rate"):
+        check_args(target, {"cfg": bad_leaf, "run_id": "r1"})
+
+    bad_nested_tuple = _Parent(
+        items=(_LeafB(rate=0.5, grid=[(1, 2), (3, "bad")]),),
+        opt=None,
+        pos=1,
+    )
+    with pytest.raises(TypeError, match=r"cfg\.items\[0\]\.grid\[1\]"):
+        check_args(target, {"cfg": bad_nested_tuple, "run_id": "r1"})
+
+    bad_annotated = _Parent(items=(), opt=None, pos=-1)
+    with pytest.raises(TypeError, match=r"cfg\.pos"):
+        check_args(target, {"cfg": bad_annotated, "run_id": "r1"})
+
+    bad_opt = _Parent(items=(), opt=_LeafA(x="nope", tags=()), pos=1)
+    with pytest.raises(TypeError, match=r"cfg\.opt\.x"):
+        check_args(target, {"cfg": bad_opt, "run_id": "r1"})
+
+    with pytest.raises(TypeError, match=r"cfg="):
+        check_args(target, {"cfg": {"items": ()}, "run_id": "r1"})
+
+
+def test_check_args_catches_typo_attrs_deleted_fields_and_untyped_params():
+    target = f"{__name__}:_dc_target"
+    mutated = _good_parent()
+    mutated.typo_field = 123
+    with pytest.raises(TypeError, match="unknown attribute.*typo_field"):
+        check_args(target, {"cfg": mutated, "run_id": "r1"})
+
+    deleted = _good_parent()
+    del deleted.opt
+    with pytest.raises(TypeError, match=r"cfg\.opt.*missing field"):
+        check_args(target, {"cfg": deleted, "run_id": "r1"})
+
+    bad_untyped = _LeafA(x="bad", tags=("a",))
+    with pytest.raises(TypeError, match=r"cfg\.x"):
+        check_args(f"{__name__}:_untyped_target", {"cfg": bad_untyped})
+
+    check_args(f"{__name__}:_slotted_target", {"cfg": _Slotted(n=1)})
+    with pytest.raises(TypeError, match=r"cfg\.n"):
+        check_args(f"{__name__}:_slotted_target", {"cfg": _Slotted(n="bad")})
+
+
+def test_check_args_checks_containers_deterministically():
+    target = f"{__name__}:_list_target"
+    bad_tail = [1] * 200 + ["oops"]
+    with pytest.raises(TypeError, match=r"xs\[200\]"):
+        check_args(target, {"xs": bad_tail, "mixed": [1, 2]})
+
+    with pytest.raises(TypeError, match=r"mixed\[200\]"):
+        check_args(target, {"xs": [1, 2], "mixed": bad_tail})
+
+
+def test_codec_round_trips_dataclasses_and_tuples_through_run(tmp_path, monkeypatch):
+    monkeypatch.delenv("SLURM_PROCID", raising=False)
+    cfg = _good_parent()
+    raw = json.loads(json.dumps(encode_args({"cfg": cfg, "run_id": "r42"})))
+    decoded = decode_args(raw)
+    assert decoded == {"cfg": cfg, "run_id": "r42"}
+    assert type(decoded["cfg"]) is _Parent
+    assert type(decoded["cfg"].items) is tuple
+    assert type(decoded["cfg"].items[0]) is _LeafA
+    assert type(decoded["cfg"].items[0].tags) is tuple
+    assert type(decoded["cfg"].items[1]) is _LeafB
+    assert type(decoded["cfg"].items[1].grid[0]) is tuple
+    assert decoded["cfg"].derived == 2
+
+    args_file = tmp_path / "args.json"
+    args_file.write_text(json.dumps(encode_args({"cfg": cfg, "run_id": "r42"})))
+    _RECEIVED.clear()
+    run_main([f"{__name__}:_dc_target", str(args_file)])
+    assert _RECEIVED == [(cfg, "r42")]
+
+
+def test_check_args_and_codec_handle_pep563_and_subclass(tmp_path, monkeypatch):
+    mod_file = tmp_path / "pep563_mod.py"
+    mod_file.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class Base:\n"
+        "    a: int\n"
+        "@dataclass\n"
+        "class Child(Base):\n"
+        "    b: tuple[str, ...]\n"
+        "def run(cfg: Base) -> None:\n"
+        "    pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import importlib
+
+    mod = importlib.import_module("pep563_mod")
+    good = mod.Child(a=1, b=("x", "y"))
+    check_args("pep563_mod:run", {"cfg": good})
+    assert decode_args(json.loads(json.dumps(encode_args({"cfg": good})))) == {"cfg": good}
+
+    bad = mod.Child(a=1, b=("x", 2))
+    with pytest.raises(TypeError, match=r"cfg\.b\[1\]"):
+        check_args("pep563_mod:run", {"cfg": bad})
+
+
+def test_codec_rejects_unserializable_values():
+    @dataclasses.dataclass
+    class _Local:
+        x: int
+
+    with pytest.raises(TypeError, match="cannot serialize dataclass"):
+        encode_args({"cfg": _Local(x=1)})
+    with pytest.raises(TypeError, match="InitVar"):
+        encode_args({"cfg": _WithInitVar(x=1)})
+    with pytest.raises(TypeError, match="reserved key"):
+        encode_args({"d": {"__dataclass__": "x"}})
+    with pytest.raises(TypeError, match="must be str"):
+        encode_args({"d": {1: "a"}})
+    with pytest.raises(TypeError, match="unsupported argument type"):
+        encode_args({"s": {1, 2}})
