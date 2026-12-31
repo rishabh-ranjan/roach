@@ -35,23 +35,20 @@ foreground for primary text, so output stays legible across light/dark modes,
 arbitrary terminal colour schemes, and `watch -c ilctop`.
 """
 
-import argparse
 import datetime
-import json
 import os
 import re
-import shlex
-import shutil
+import resource
+import socket
 import subprocess
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
-# --- environment -------------------------------------------------------------
-# Strip SLURM_* so an `srun` we launch is not treated as a sub-step of a job
-# this tool might itself be running inside.
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("SLURM")}
 ME = os.environ.get("USER") or "?"
+LOCAL_HOST = socket.gethostname().split(".", 1)[0]
+SAMPLE_SECS = 0.25
 
 def _under_watch():
     """True if an ancestor process is `watch` (which pipes us, hiding the tty).
@@ -202,17 +199,31 @@ def disp_type(t):
     return GPU_TYPE_DISP.get(t, t)
 
 
+def _term_cols():
+    try:
+        return os.get_terminal_size().columns
+    except OSError:
+        return 120
+
+
+def _has_bin(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return True
+    return False
+
+
 def term_width():
-    """Terminal width, also when stdout is a pipe (e.g. under `watch`)."""
     if os.environ.get("COLUMNS", "").isdigit():
         return int(os.environ["COLUMNS"])
     if sys.stdout.isatty():
-        return shutil.get_terminal_size((120, 40)).columns
+        return _term_cols()
     try:
         with open("/dev/tty") as t:
             return os.get_terminal_size(t.fileno()).columns
     except Exception:
-        return shutil.get_terminal_size((120, 40)).columns
+        return _term_cols()
 
 
 def paint(s, *codes):
@@ -257,13 +268,38 @@ def qos_split(pairs):
         "%d %s" % (tot[q], paint(q, *qos_codes(q))) for q in qs)
 
 
-def run(cmd, timeout=20):
+def run(cmd, timeout=20, inp=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = subprocess.run(cmd, input=inp, capture_output=True, text=True,
                            timeout=timeout, env=ENV)
         return p.returncode, p.stdout
     except Exception:
         return 1, ""
+
+
+def pmap(fn, items, max_workers=16):
+    if not items:
+        return []
+    if len(items) == 1:
+        return [fn(items[0])]
+    res = [None] * len(items)
+    sem = threading.Semaphore(max_workers)
+
+    def worker(i, x):
+        try:
+            res[i] = fn(x)
+        finally:
+            sem.release()
+
+    threads = []
+    for i, x in enumerate(items):
+        sem.acquire()
+        t = threading.Thread(target=worker, args=(i, x))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    return res
 
 
 def parse_mem(s):
@@ -315,60 +351,175 @@ def available(state):
                    ("down", "drain", "drng", "resv", "maint", "fail", "boot", "unk"))
 
 
-def get_nodes():
-    """name -> {type, cap, state}; only GPU nodes."""
-    _, out = run(["sinfo", "-N", "-h", "-o", "%N|%G|%t"])
-    nodes = {}
+_TRES_GPU = re.compile(r"gres/gpu=(\d+)")
+_TRES_CPU = re.compile(r"cpu=(\d+)")
+_TRES_MEM = re.compile(r"mem=([0-9.]+[KMGT]?)")
+_GRES_GPU = re.compile(r"gpu:([^:]+):(\d+)")
+_SC_JOBID = re.compile(r"^JobId=(\S+)")
+_SC_ARRID = re.compile(r"(?:^| )ArrayJobId=(\S+)")
+_SC_FIELD = re.compile(
+    r"(?:^| )(UserId|QOS|JobState|NodeList|NumNodes|AllocTRES|ReqTRES|OverSubscribe)=(\S*)"
+)
+_CG_JOB = re.compile(r"/job_(\d+)(?:/|$)")
+
+
+def get_cluster_info():
+    _, out = run(["sinfo", "-N", "-h", "-o", "%N|%G|%t|%C"])
+    nodes, cpus = {}, {}
     for line in out.splitlines():
         p = line.split("|")
-        if len(p) < 3 or p[0] in nodes:
+        if len(p) < 4:
             continue
-        name, gres, state = p[0], p[1], p[2]
-        gtype, gcnt = None, 0
-        for g in gres.split(","):
-            m = re.match(r"gpu:([^:]+):(\d+)", g)
-            if m:
-                gtype, gcnt = m.group(1), int(m.group(2))
-                break
-        if gcnt:
-            nodes[name] = dict(type=gtype, cap=gcnt, state=state)
-    return nodes
+        name, gres, state, cstr = p[0], p[1], p[2], p[3]
+        if name not in cpus:
+            f = cstr.split("/")
+            if len(f) >= 4:
+                try:
+                    cpus[name] = dict(alloc=int(f[0]), idle=int(f[1]), total=int(f[3]))
+                except ValueError:
+                    pass
+        if name not in nodes:
+            gtype, gcnt = None, 0
+            for g in gres.split(","):
+                m = _GRES_GPU.match(g)
+                if m:
+                    gtype, gcnt = m.group(1), int(m.group(2))
+                    break
+            if gcnt:
+                nodes[name] = dict(type=gtype, cap=gcnt, state=state)
+    return nodes, cpus
+
+
+def get_nodes():
+    return get_cluster_info()[0]
 
 
 def get_cpus():
-    """name -> {alloc, idle, total} for every node (GPU and CPU-only alike)."""
-    _, out = run(["sinfo", "-N", "-h", "-o", "%N|%C"])
-    cpus = {}
-    for line in out.splitlines():
-        p = line.split("|")
-        if len(p) < 2 or p[0] in cpus:
-            continue
-        f = p[1].split("/")
-        if len(f) < 4:
-            continue
-        try:
-            cpus[p[0]] = dict(alloc=int(f[0]), idle=int(f[1]), total=int(f[3]))
-        except ValueError:
-            pass
-    return cpus
+    return get_cluster_info()[1]
 
 
 _NLCACHE = {}
 
 
+def _expand_hostlist(nl):
+    parts, buf, depth = [], [], 0
+    for ch in nl:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth < 0:
+                return None
+        if ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if depth != 0:
+        return None
+    parts.append("".join(buf))
+    res = []
+    for part in parts:
+        if "[" not in part:
+            if part:
+                res.append(part)
+            continue
+        m = re.fullmatch(r"([^\[\]]*)\[([^\[\]]+)\]([^\[\]]*)", part)
+        if not m:
+            return None
+        pre, body, suf = m.groups()
+        for item in body.split(","):
+            if "-" in item:
+                a, b = item.split("-", 1)
+                if not (a.isdigit() and b.isdigit()):
+                    return None
+                lo, hi = int(a), int(b)
+                if lo > hi:
+                    return None
+                w = len(a) if a.startswith("0") and len(a) > 1 else 0
+                for n in range(lo, hi + 1):
+                    s = ("%0*d" % (w, n)) if w else str(n)
+                    res.append(pre + s + suf)
+            else:
+                if not item.isdigit():
+                    return None
+                res.append(pre + item + suf)
+    return res
+
+
 def expand_nodes(nl):
     if nl in _NLCACHE:
         return _NLCACHE[nl]
-    if "[" in nl:
-        _, out = run(["scontrol", "show", "hostnames", nl])
-        r = out.split()
+    if not nl:
+        r = []
+    elif "[" in nl or "," in nl:
+        r = _expand_hostlist(nl)
+        if r is None:
+            _, out = run(["scontrol", "show", "hostnames", nl])
+            r = out.split()
     else:
-        r = [nl] if nl else []
+        r = [nl]
     _NLCACHE[nl] = r
     return r
 
 
-def get_running():
+def _scontrol_batch(ids, max_workers=8):
+    if not ids:
+        return [], True
+    nproc = min(max_workers, max(1, (len(ids) + 3) // 4))
+    chunks = [ids[i::nproc] for i in range(nproc) if ids[i::nproc]]
+    res = pmap(lambda ch: run(["scontrol", "-o"],
+                              inp="\n".join("show job " + j for j in ch) + "\n",
+                              timeout=15),
+               chunks, max_workers=nproc)
+    return [out for _, out in res], all(rc == 0 for rc, _ in res)
+
+
+def _parse_scontrol_fields(line):
+    i_uid = line.find(" UserId=")
+    if i_uid < 0:
+        return None
+    i_cmd = line.find(" Command=", i_uid)
+    mid = line[i_uid + 1:i_cmd if i_cmd >= 0 else len(line)]
+    d = {}
+    for k, v in _SC_FIELD.findall(mid):
+        d.setdefault(k, v)
+    return d
+
+
+def _parse_scontrol_running(outs):
+    parsed = {}
+    for out in outs:
+        for line in out.splitlines():
+            if not line.startswith("JobId="):
+                continue
+            m_id = _SC_JOBID.match(line)
+            if not m_id:
+                continue
+            jid = m_id.group(1)
+            if jid in parsed:
+                continue
+            d = _parse_scontrol_fields(line)
+            if not d or d.get("JobState") != "RUNNING":
+                continue
+            tres = d.get("AllocTRES", "")
+            mg = _TRES_GPU.search(tres)
+            mc = _TRES_CPU.search(tres)
+            nn_s = d.get("NumNodes", "1").split("-", 1)[0]
+            nl = d.get("NodeList", "")
+            parsed[jid] = dict(
+                user=d.get("UserId", "").split("(", 1)[0],
+                qos=d.get("QOS", ""),
+                nn=int(nn_s) if nn_s.isdigit() else 1,
+                nodelist="" if nl == "(null)" else nl,
+                gpu=int(mg.group(1)) if mg else 0,
+                cpu=int(mc.group(1)) if mc else 0,
+                excl=d.get("OverSubscribe", "OK").upper() not in ("OK", "YES", ""),
+            )
+    return parsed
+
+
+def _get_running_squeue():
     _, out = run(["squeue", "-h", "-t", "R", "-O",
                   "UserName:|,QOS:|,NumNodes:|,NodeList:|,tres-alloc:|,OverSubscribe:|"])
     jobs = []
@@ -376,8 +527,8 @@ def get_running():
         f = line.split("|")
         if len(f) < 6:
             continue
-        m = re.search(r"gres/gpu=(\d+)", f[4])
-        c = re.search(r"cpu=(\d+)", f[4])
+        m = _TRES_GPU.search(f[4])
+        c = _TRES_CPU.search(f[4])
         jobs.append(dict(user=f[0].strip(), qos=f[1].strip(),
                          nn=int(f[2].strip() or 1), nodelist=f[3].strip(),
                          gpu=int(m.group(1)) if m else 0,
@@ -386,111 +537,226 @@ def get_running():
     return jobs
 
 
-def get_my_jobs():
-    # Name queried LAST: job names can contain '|' (our delimiter); trailing
-    # fields absorb the overflow instead of misaligning earlier columns.
-    _, out = run(["squeue", "-h", "-u", ME, "-t", "R", "-O",
-                  "JobID:|,QOS:|,NodeList:|,tres-alloc:|,OverSubscribe:|,StartTime:|,Name:|"])
-    jobs = []
-    for line in out.splitlines():
-        f = line.split("|")
-        if len(f) < 7:
-            continue
-        tres = f[3]
-        g = re.search(r"gres/gpu=(\d+)", tres)
-        cpu = re.search(r"cpu=(\d+)", tres)
-        mem = re.search(r"mem=([0-9.]+[KMGT]?)", tres)
-        nds = expand_nodes(f[2].strip()) if f[2].strip() else []
-        jobs.append(dict(
-            jobid=f[0].strip(), qos=f[1].strip(),
-            nodes=nds, node=nds[0] if nds else "",
-            gpu=int(g.group(1)) if g else 0,
-            cpu=int(cpu.group(1)) if cpu else 0,
-            mem=parse_mem(mem.group(1)) if mem else None,
-            excl=f[4].strip().upper() not in ("OK", "YES", ""),
-            start=parse_time(f[5].strip()),
-            name="|".join(f[6:]).strip().rstrip("|"),
-        ))
-    return jobs
+def get_running(my_ready=None, shared=None):
+    rc, out = run(["squeue", "-h", "-t", "R", "--only-job-state", "-O", "JobArrayID:64"])
+    if rc != 0:
+        return _get_running_squeue()
+    ids = out.split()
+    if len(ids) > 1000:
+        return _get_running_squeue()
+    seen = {}
+    my_ids = set()
+    if my_ready is not None:
+        my_ready.wait()
+        for j in shared.get("my_run", ()):
+            seen[j["jobid"]] = j
+        my_ids = shared.get("my_ids", set())
+    rem = [j for j in ids if j not in my_ids]
+    if rem:
+        outs, all_ok = _scontrol_batch(rem)
+        parsed = _parse_scontrol_running(outs)
+        if not parsed and not all_ok:
+            return _get_running_squeue()
+        for jid, rec in parsed.items():
+            seen.setdefault(jid, rec)
+    return list(seen.values())
 
 
-def job_detail(jobid):
-    """Totals for one job straight from scontrol's ReqTRES (job-wide, exact).
-
-    squeue's MinMemory is ambiguous (per node, per cpu or per gpu), so the whole
-    request can only be read off ReqTRES.
-    """
-    if not jobid:
-        return {}
-    _, out = run(["scontrol", "show", "job", "-o", jobid], timeout=10)
-    d = dict(t.split("=", 1) for t in out.split() if "=" in t)
-    tres = dict(kv.split("=", 1) for kv in d.get("ReqTRES", "").split(",") if "=" in kv)
-    return dict(mem=parse_mem(tres["mem"]) if "mem" in tres else None,
+def _fill_pending_details(recs):
+    want = {r["jobid"] for r in recs if r["jobid"]}
+    outs, _ = _scontrol_batch(sorted(want))
+    details = {}
+    for out in outs:
+        for line in out.splitlines():
+            if not line.startswith("JobId="):
+                continue
+            m_id = _SC_JOBID.match(line)
+            d = _parse_scontrol_fields(line)
+            if not m_id or not d:
+                continue
+            tres = dict(kv.split("=", 1) for kv in d.get("ReqTRES", "").split(",") if "=" in kv)
+            det = dict(
+                mem=parse_mem(tres["mem"]) if "mem" in tres else None,
                 cpu=int(tres.get("cpu", 0) or 0),
                 gpu=int(tres.get("gres/gpu", 0) or 0),
-                excl=d.get("OverSubscribe", "OK").upper() not in ("OK", "YES"))
+                excl=d.get("OverSubscribe", "OK").upper() not in ("OK", "YES"),
+            )
+            m_arr = _SC_ARRID.search(line[:line.find(" UserId=")])
+            for k in (m_id.group(1), m_arr.group(1) if m_arr else None):
+                if k and k in want:
+                    details[k] = det
+    for r in recs:
+        det = details.get(r["jobid"])
+        if det:
+            r["excl"] = det["excl"]
+            r["cpu"] = det["cpu"] or r["cpu"]
+            r["mem"] = det["mem"]
+            r["gpu"] = det["gpu"] or r["cnt"]
+
+
+def get_my_and_pending():
+    _, out = run(["squeue", "-h", "-u", ME, "-t", "R,PD", "-O",
+                  "StateCompact:|,JobID:|,JobArrayID:|,UserName:|,QOS:|,"
+                  "NodeList:|,tres-alloc:|,OverSubscribe:|,StartTime:|,"
+                  "tres-per-node:|,NumCPUs:|,NumNodes:|,Reason:|,Name:|"])
+    my, my_running, my_ids, pend, need_detail = [], [], set(), [], []
+    for line in out.splitlines():
+        f = line.split("|")
+        if len(f) < 14:
+            continue
+        state = f[0].strip()
+        jid = f[1].strip()
+        jaid = f[2].strip()
+        user = f[3].strip()
+        qos = f[4].strip()
+        nl = f[5].strip()
+        tres_s = f[6].strip()
+        os_s = f[7].strip()
+        st = f[8].strip()
+        tpn = f[9].strip()
+        ncpus = f[10].strip()
+        nnodes = f[11].strip()
+        reason = f[12].strip().strip("()")
+        name = "|".join(f[13:]).strip().rstrip("|")
+        excl = os_s.upper() not in ("OK", "YES", "")
+        if state == "R":
+            g = _TRES_GPU.search(tres_s)
+            c = _TRES_CPU.search(tres_s)
+            mem = _TRES_MEM.search(tres_s)
+            nds = expand_nodes(nl) if nl else []
+            gpu_n = int(g.group(1)) if g else 0
+            cpu_n = int(c.group(1)) if c else 0
+            my.append(dict(
+                jobid=jid, qos=qos,
+                nodes=nds, node=nds[0] if nds else "",
+                gpu=gpu_n, cpu=cpu_n,
+                mem=parse_mem(mem.group(1)) if mem else None,
+                excl=excl, start=parse_time(st), name=name,
+            ))
+            my_running.append(dict(
+                jobid=jid, user=user, qos=qos, nn=int(nnodes or 1), nodelist=nl,
+                gpu=gpu_n, cpu=cpu_n, excl=excl,
+            ))
+            if jid:
+                my_ids.add(jid)
+            if jaid:
+                my_ids.add(jaid)
+        elif state == "PD":
+            rest = tpn[len("gres/gpu:"):] if tpn.startswith("gres/gpu:") else ""
+            if rest == "" or rest == "0":
+                gtype, cnt = "cpu", 0
+            elif rest.isdigit():
+                gtype, cnt = "any", int(rest)
+            else:
+                t, _, c = rest.rpartition(":")
+                gtype, cnt = t, int(c) if c.isdigit() else 1
+            tres = dict(kv.split("=", 1) for kv in tres_s.split(",") if "=" in kv)
+            rec = dict(
+                user=user, qos=qos, type=gtype, cnt=cnt,
+                excl=excl,
+                eta=parse_time(st),
+                cpu=int(tres.get("cpu", 0) or 0) or int(ncpus or 0),
+                mem=parse_mem(tres["mem"]) if "mem" in tres else None,
+                gpu=int(tres.get("gres/gpu", 0) or 0) or cnt,
+                nn=int(nnodes or 1),
+                jobid=jid, reason=reason, name=name,
+            )
+            if not tres and jid:
+                need_detail.append(rec)
+            pend.append(rec)
+    if need_detail:
+        _fill_pending_details(need_detail)
+    return my, my_running, my_ids, pend
+
+
+def get_my_jobs():
+    return get_my_and_pending()[0]
 
 
 def get_pending():
-    # Name last: it may contain our '|' delimiter (see get_my_jobs).
-    _, out = run(["squeue", "-h", "-u", ME, "-t", "PD", "-O",
-                  "UserName:|,QOS:|,tres-per-node:|,StartTime:|,NumCPUs:|,"
-                  "MinMemory:|,NumNodes:|,JobID:|,Reason:|,Name:|"])
-    pend = []
-    for line in out.splitlines():
-        f = line.split("|")
-        if len(f) < 10:
-            continue
-        user, qos, b, st = f[0].strip(), f[1].strip(), f[2].strip(), f[3].strip()
-        rest = b[len("gres/gpu:"):] if b.startswith("gres/gpu:") else ""
-        if rest == "" or rest == "0":
-            gtype, cnt = "cpu", 0
-        elif rest.isdigit():
-            gtype, cnt = "any", int(rest)
-        else:
-            t, _, c = rest.rpartition(":")
-            gtype, cnt = t, int(c) if c.isdigit() else 1
-        detail = job_detail(f[7].strip())
-        pend.append(dict(user=user, qos=qos, type=gtype, cnt=cnt,
-                         excl=detail.get("excl", False),
-                         eta=parse_time(st),
-                         cpu=detail.get("cpu") or int(f[4].strip() or 0),
-                         mem=detail.get("mem"),
-                         gpu=detail.get("gpu") or cnt,
-                         nn=int(f[6].strip() or 1),
-                         jobid=f[7].strip(),
-                         reason=f[8].strip().strip("()"),
-                         name="|".join(f[9:]).strip().rstrip("|")))
-    return pend
+    return get_my_and_pending()[3]
 
 
-def collect_node(task):
-    """Live GPU + CPU stats for one (job, node) pair via a single srun --overlap.
-
-    A multi-node job has one cgroup and one set of GPUs per node, so it needs
-    one probe per node; the caller merges the per-node results.
-    """
-    job, node = task
-    jid = job["jobid"]
-    if not node:
+def _self_cgroup_jobid():
+    try:
+        with open("/proc/self/cgroup") as f:
+            m = _CG_JOB.search(f.read())
+            return m.group(1) if m else None
+    except OSError:
         return None
+
+
+def _ru_usec():
+    r1 = resource.getrusage(resource.RUSAGE_SELF)
+    r2 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return int((r1.ru_utime + r1.ru_stime + r2.ru_utime + r2.ru_stime) * 1e6)
+
+
+def _read_cg_usec(path):
+    with open(path) as f:
+        for ln in f:
+            if ln.startswith("usage_usec "):
+                return int(ln.split()[1])
+    return None
+
+
+def _read_local_mem(cg_dir):
+    anon = mmax = None
+    try:
+        with open(cg_dir + "/memory.stat") as f:
+            for ln in f:
+                if ln.startswith("anon "):
+                    anon = int(ln.split()[1])
+                    break
+    except OSError:
+        pass
+    try:
+        with open(cg_dir + "/memory.max") as f:
+            s = f.read().strip()
+            if s.isdigit():
+                mmax = int(s)
+    except OSError:
+        pass
+    return anon, mmax
+
+
+def _probe_srun(jid, node, want_gpu, extra_jids=()):
+    all_jids = [jid] + list(extra_jids)
+    gpu_block = (
+        'sleep %.2f & sp=$!\n'
+        'nvidia-smi --query-gpu=index,utilization.gpu,memory.used,'
+        'memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null\n'
+        'wait $sp\n'
+    ) % SAMPLE_SECS if want_gpu else 'sleep %.2f\n' % SAMPLE_SECS
     snippet = (
-        "B=/sys/fs/cgroup/system.slice/slurmstepd.scope/job_%s\n"
-        "nvidia-smi --query-gpu=index,utilization.gpu,memory.used,"
-        "memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null\n"
-        "echo @CG\n"
-        'echo -n "T1 "; date +%%s%%N\n'
-        'echo -n "U1 "; grep ^usage_usec $B/cpu.stat 2>/dev/null\n'
-        "sleep 0.4\n"
-        'echo -n "T2 "; date +%%s%%N\n'
-        'echo -n "U2 "; grep ^usage_usec $B/cpu.stat 2>/dev/null\n'
-        'echo -n "AN "; grep "^anon " $B/memory.stat 2>/dev/null\n'
-        'echo -n "MX "; cat $B/memory.max 2>/dev/null\n'
-    ) % jid
-    _, out = run(["srun", "--jobid", jid, "--overlap", "-w", node,
-                  "--ntasks=1", "bash", "-c", snippet], timeout=30)
+        'C=/sys/fs/cgroup/system.slice/slurmstepd.scope\n'
+        'S="$C/job_%s/step_${SLURM_STEP_ID}"\n'
+        'JIDS="%s"\n'
+        'T1=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
+        'read -r _ S1 < "$S/cpu.stat" 2>/dev/null\n'
+        'U1=""\n'
+        'for j in $JIDS; do read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && U1="$U1 $j:$u"; done\n'
+        '%s'
+        'T2=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
+        'read -r _ S2 < "$S/cpu.stat" 2>/dev/null\n'
+        'echo @CG\n'
+        'echo "T1 $T1"\n'
+        'echo "T2 $T2"\n'
+        'echo "S1 $S1"\n'
+        'echo "S2 $S2"\n'
+        'echo "U1$U1"\n'
+        'for j in $JIDS; do\n'
+        '  read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && echo "U2 $j $u"\n'
+        '  while read -r k v; do [ "$k" = anon ] && { echo "AN $j $v"; break; }; done < "$C/job_$j/memory.stat" 2>/dev/null\n'
+        '  read -r mx < "$C/job_$j/memory.max" 2>/dev/null && echo "MX $j $mx"\n'
+        'done\n'
+    ) % (jid, " ".join(all_jids), gpu_block)
+    _, out = run(["srun", "--jobid", jid, "--overlap", "--mem=0", "-D", "/tmp",
+                  "-w", node, "--ntasks=1", "bash", "-c", snippet], timeout=30)
     if "@CG" not in out:
-        return None
+        if extra_jids:
+            return _probe_srun(extra_jids[0], node, False, extra_jids[1:])
+        return {}
     head, tail = out.split("@CG", 1)
     gpus = []
     for ln in head.splitlines():
@@ -501,19 +767,79 @@ def collect_node(task):
                                  mu=float(p[2]), mt=float(p[3]), pw=float(p[4])))
             except ValueError:
                 pass
-    d = {}
+    t1 = t2 = s1 = s2 = None
+    u1, u2, an, mx = {}, {}, {}, {}
     for ln in tail.splitlines():
-        tag, _, val = ln.partition(" ")
-        num = re.search(r"(\d+)", val)
-        if tag in ("T1", "T2"):
-            d[tag] = int(num.group(1)) if num else None
-        elif tag in ("U1", "U2", "AN", "MX"):
-            d[tag] = int(num.group(1)) if num else None
-    cores = None
-    if all(d.get(k) is not None for k in ("T1", "T2", "U1", "U2")) and d["T2"] > d["T1"]:
-        cores = (d["U2"] - d["U1"]) / 1e6 / ((d["T2"] - d["T1"]) / 1e9)
-    return dict(node=node, gpus=gpus, anon=d.get("AN"),
-                mmax=d.get("MX"), cores=cores)
+        p = ln.split()
+        if not p:
+            continue
+        tag = p[0]
+        if tag == "T1" and len(p) >= 2:
+            try:
+                t1 = float(p[1])
+            except ValueError:
+                pass
+        elif tag == "T2" and len(p) >= 2:
+            try:
+                t2 = float(p[1])
+            except ValueError:
+                pass
+        elif tag == "S1" and len(p) >= 2 and p[1].isdigit():
+            s1 = int(p[1])
+        elif tag == "S2" and len(p) >= 2 and p[1].isdigit():
+            s2 = int(p[1])
+        elif tag == "U1":
+            for tok in p[1:]:
+                k, _, v = tok.partition(":")
+                if v.isdigit():
+                    u1[k] = int(v)
+        elif tag == "U2" and len(p) >= 3 and p[2].isdigit():
+            u2[p[1]] = int(p[2])
+        elif tag == "AN" and len(p) >= 3 and p[2].isdigit():
+            an[p[1]] = int(p[2])
+        elif tag == "MX" and len(p) >= 3 and p[2].isdigit():
+            mx[p[1]] = int(p[2])
+    dt = (t2 - t1) if (t1 is not None and t2 is not None and t2 > t1) else None
+    step_du = (s2 - s1) if (s1 is not None and s2 is not None) else 0
+    results = {}
+    for j in all_jids:
+        cores = None
+        if dt is not None and j in u1 and j in u2:
+            du = u2[j] - u1[j]
+            if j == jid:
+                du = max(0, du - step_du)
+            cores = du / 1e6 / dt
+        if j == jid or cores is not None or j in an or j in mx:
+            results[j] = dict(
+                node=node,
+                gpus=gpus if (want_gpu and j == jid) else [],
+                anon=an.get(j),
+                mmax=mx.get(j),
+                cores=cores,
+            )
+    return results
+
+
+def collect_node(task):
+    job, node = task
+    jid = job["jobid"]
+    if not node:
+        return None
+    if job["gpu"] == 0 and node == LOCAL_HOST:
+        cg = "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_" + jid
+        try:
+            u1 = _read_cg_usec(cg + "/cpu.stat")
+            t1 = time.monotonic_ns()
+            if u1 is not None:
+                time.sleep(SAMPLE_SECS)
+                u2 = _read_cg_usec(cg + "/cpu.stat")
+                t2 = time.monotonic_ns()
+                anon, mmax = _read_local_mem(cg)
+                cores = ((u2 - u1) / 1e6 / ((t2 - t1) / 1e9)) if (u2 is not None and t2 > t1) else None
+                return dict(node=node, gpus=[], anon=anon, mmax=mmax, cores=cores)
+        except OSError:
+            pass
+    return _probe_srun(jid, node, job["gpu"] > 0).get(jid)
 
 
 # --- user -> single character ------------------------------------------------
@@ -1052,20 +1378,139 @@ def fmt_eta(dt, now):
 
 
 def collect(no_live):
-    nodes = get_nodes()
-    running = get_running()
-    my = get_my_jobs()
-    pending = get_pending()
-    cpus = get_cpus()
+    self_snap = None
     if not no_live:
-        tasks = [(j, nd) for j in my for nd in (j["nodes"] or [])]
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            res = list(ex.map(collect_node, tasks))
+        sjid = _self_cgroup_jobid()
+        if sjid:
+            cg = "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_" + sjid
+            try:
+                u1 = _read_cg_usec(cg + "/cpu.stat")
+                if u1 is not None:
+                    self_snap = (sjid, cg, time.monotonic_ns(), u1, _ru_usec())
+            except OSError:
+                pass
+
+    res = {}
+    my_ready = threading.Event()
+    live_threads = []
+    live_res = {}
+    local_snaps = []
+
+    def t_cluster():
+        res["cluster"] = get_cluster_info()
+
+    def t_my():
+        try:
+            my, my_run, my_ids, pend = get_my_and_pending()
+            res["my"] = my
+            res["my_run"] = my_run
+            res["my_ids"] = my_ids
+            res["pend"] = pend
+        finally:
+            my_ready.set()
+        my = res.get("my", [])
+        if not no_live and my:
+            tasks = [(j, nd) for j in my for nd in (j["nodes"] or [])]
+            res["tasks"] = tasks
+            remote_gpu = {}
+            remote_cpu = {}
+            for idx, (j, nd) in enumerate(tasks):
+                if not nd:
+                    continue
+                jid = j["jobid"]
+                if j["gpu"] == 0 and nd == LOCAL_HOST:
+                    if self_snap and jid == self_snap[0]:
+                        local_snaps.append((idx, jid, self_snap[1], self_snap[2], self_snap[3], True))
+                        continue
+                    cg = "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_" + jid
+                    try:
+                        u1 = _read_cg_usec(cg + "/cpu.stat")
+                        if u1 is not None:
+                            local_snaps.append((idx, jid, cg, time.monotonic_ns(), u1, False))
+                            continue
+                    except OSError:
+                        pass
+                if j["gpu"] > 0:
+                    remote_gpu.setdefault(nd, []).append((idx, jid))
+                else:
+                    remote_cpu.setdefault(nd, []).append((idx, jid))
+
+            batches = []
+            for nd, glst in remote_gpu.items():
+                clst = remote_cpu.pop(nd, [])
+                batches.append((nd, glst[0], True, clst))
+                for item in glst[1:]:
+                    batches.append((nd, item, True, []))
+            for nd, clst in remote_cpu.items():
+                batches.append((nd, clst[0], False, clst[1:]))
+
+            sem = threading.Semaphore(32)
+            for nd, (host_idx, host_jid), want_gpu, extras in batches:
+                sem.acquire()
+
+                def probe(node=nd, h_idx=host_idx, h_jid=host_jid, wg=want_gpu, ex=extras):
+                    try:
+                        out_map = _probe_srun(h_jid, node, wg, [j for _, j in ex])
+                        live_res[h_idx] = out_map.get(h_jid)
+                        for e_idx, e_jid in ex:
+                            live_res[e_idx] = out_map.get(e_jid)
+                    finally:
+                        sem.release()
+
+                th = threading.Thread(target=probe)
+                th.start()
+                live_threads.append(th)
+
+    def t_running():
+        res["running"] = get_running(my_ready, res)
+
+    th_c = threading.Thread(target=t_cluster)
+    th_m = threading.Thread(target=t_my)
+    th_r = threading.Thread(target=t_running)
+    th_c.start()
+    th_m.start()
+    th_r.start()
+    th_c.join()
+    th_m.join()
+    th_r.join()
+    for th in live_threads:
+        th.join()
+
+    if local_snaps:
+        latest_t1 = max(t1 for _, _, _, t1, _, _ in local_snaps)
+        rem = SAMPLE_SECS - (time.monotonic_ns() - latest_t1) / 1e9
+        if rem > 0:
+            time.sleep(rem)
+        ru2 = _ru_usec()
+        ru1 = self_snap[4] if self_snap else ru2
+        self_du = max(0, ru2 - ru1)
+        for idx, jid, cg, t1, u1, is_self in local_snaps:
+            try:
+                u2 = _read_cg_usec(cg + "/cpu.stat")
+                t2 = time.monotonic_ns()
+                anon, mmax = _read_local_mem(cg)
+                cores = None
+                if u2 is not None and t2 > t1:
+                    du = u2 - u1
+                    if is_self:
+                        du = max(0, du - self_du)
+                    cores = du / 1e6 / ((t2 - t1) / 1e9)
+                live_res[idx] = dict(node=LOCAL_HOST, gpus=[], anon=anon, mmax=mmax, cores=cores)
+            except OSError:
+                live_res[idx] = _probe_srun(jid, LOCAL_HOST, False).get(jid)
+
+    nodes, cpus = res["cluster"]
+    running = res["running"]
+    my = res["my"]
+    pending = res["pend"]
+    tasks = res.get("tasks", [])
+    if not no_live and tasks:
         per_job = {}
-        for (j, _nd), r in zip(tasks, res):
+        for idx, (j, _nd) in enumerate(tasks):
+            r = live_res.get(idx)
             if r:
                 per_job.setdefault(id(j), []).append(r)
-        for j in my:                      # merge the per-node probes into one view
+        for j in my:
             rs = per_job.get(id(j))
             if not rs:
                 continue
@@ -1080,10 +1525,8 @@ def collect(no_live):
     return nodes, running, my, pending, cpus
 
 
-def build(no_live):
-    nodes, running, my, pending, cpus = collect(no_live)
-    # keep one column spare: a line that exactly fills the terminal makes it
-    # wrap, which under `watch` pushes everything down and eats blank lines
+def build(no_live, data=None):
+    nodes, running, my, pending, cpus = collect(no_live) if data is None else data
     width = max(20, term_width() - 1)
     return render(nodes, running, my, pending, cpus, width)
 
@@ -1144,6 +1587,7 @@ def as_json(nodes, running, my, pending, cpus):
 
 
 def run_remote(argv, capture=False):
+    import shlex
     parts = [
         "ILCTOP_REMOTE=1",
         "COLUMNS=%d" % term_width(),
@@ -1161,7 +1605,36 @@ def run_remote(argv, capture=False):
                               stdout=subprocess.PIPE if capture else None)
 
 
-def main():
+def parse_args(argv):
+    if not argv:
+        return None, False, False
+    watch = None
+    no_live = False
+    as_j = False
+    i = 0
+    ok = True
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-n", "--no-live"):
+            no_live = True
+        elif a in ("-j", "--json"):
+            as_j = True
+        elif a in ("-w", "--watch"):
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                try:
+                    watch = float(argv[i + 1])
+                    i += 1
+                except ValueError:
+                    watch = 5.0
+            else:
+                watch = 5.0
+        else:
+            ok = False
+            break
+        i += 1
+    if ok:
+        return watch, no_live, as_j
+    import argparse
     ap = argparse.ArgumentParser(description="at-a-glance ILC cluster GPU/job view")
     ap.add_argument("-w", "--watch", nargs="?", type=float, const=5.0, default=None,
                     metavar="SEC", help="refresh every SEC seconds (default 5)")
@@ -1169,45 +1642,58 @@ def main():
                     help="skip per-job srun probes (SLURM allocation view only, fast)")
     ap.add_argument("-j", "--json", action="store_true",
                     help="print the data as json, for scripts and agents")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    return args.watch, args.no_live, args.json
 
-    if USE_COLOR and not args.json:
-        init_palette(detect_theme())
 
-    if not (os.path.isdir("/dfs/user") and shutil.which("sinfo")):
+def main():
+    watch, no_live, as_j = parse_args(sys.argv[1:])
+
+    if not (os.path.isdir("/dfs/user") and _has_bin("sinfo")):
+        if USE_COLOR and not as_j:
+            init_palette(detect_theme())
         if os.environ.get("ILCTOP_REMOTE"):
             sys.exit("ilctop: ILC cluster not found on remote host")
-        rargs = (["-n"] if args.no_live else []) + (["--json"] if args.json else [])
+        rargs = (["-n"] if no_live else []) + (["--json"] if as_j else [])
         try:
-            if args.watch:
-                while True:
-                    p = run_remote(rargs, capture=True)
-                    if p.returncode != 0:
-                        sys.exit(p.returncode)
-                    sys.stdout.buffer.write(b"\033[H\033[2J" + p.stdout)
-                    sys.stdout.buffer.flush()
-                    time.sleep(args.watch)
+            if watch:
+                sys.exit(run_remote(rargs + ["-w", str(watch)]).returncode)
             else:
                 sys.exit(run_remote(rargs).returncode)
         except KeyboardInterrupt:
             pass
         return
 
-    if args.json:
-        print(json.dumps(as_json(*collect(args.no_live)), indent=1))
+    if as_j:
+        import json
+        print(json.dumps(as_json(*collect(no_live)), indent=1))
         return
 
-    if args.watch:
+    first_data = None
+    if USE_COLOR:
+        box = {}
+
+        def bg():
+            box["data"] = collect(no_live)
+
+        th = threading.Thread(target=bg)
+        th.start()
+        init_palette(detect_theme())
+        th.join()
+        first_data = box["data"]
+
+    if watch:
         try:
             while True:
-                out = "\n".join(build(args.no_live))
+                out = "\n".join(build(no_live, first_data))
+                first_data = None
                 sys.stdout.write("\033[H\033[2J" + out + "\n")
                 sys.stdout.flush()
-                time.sleep(args.watch)
+                time.sleep(watch)
         except KeyboardInterrupt:
             pass
     else:
-        print("\n".join(build(args.no_live)))
+        print("\n".join(build(no_live, first_data)))
 
 
 if __name__ == "__main__":
