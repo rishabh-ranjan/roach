@@ -1,4 +1,3 @@
-import time
 import pytest
 from roach.slurm.clusters import ilctop
 
@@ -113,7 +112,7 @@ def test_probe_srun_batched_and_step_subtraction(monkeypatch):
         "MX 102 4294967296",
     ])
     monkeypatch.setattr(ilctop, "run", lambda cmd, **kw: (0, out))
-    res, cgn = ilctop._probe_srun("101", "ampere1", True, ["102"])
+    res = ilctop._probe_srun("101", "ampere1", True, ["102"])
     assert set(res) == {"101", "102"}
     assert res["101"]["cores"] == pytest.approx(2.0)
     assert len(res["101"]["gpus"]) == 1
@@ -121,32 +120,6 @@ def test_probe_srun_batched_and_step_subtraction(monkeypatch):
     assert res["102"]["cores"] == pytest.approx(2.0)
     assert res["102"]["gpus"] == []
     assert res["102"]["anon"] == 2147483648
-    assert cgn == {"101": [1000.25, 1525000], "102": [1000.25, 2500000]}
-
-
-def test_probe_srun_zero_sleep_prev_map(monkeypatch):
-    seen_snippets = []
-
-    def fake_run(cmd, **kw):
-        seen_snippets.append(cmd[-1])
-        out = "\n".join([
-            "0, 50, 10240, 81920, 180.0",
-            "@CG",
-            "T2 1004.000000",
-            "S2 20000",
-            "U2 101 9020000",
-            "AN 101 536870912",
-            "MX 101 8589934592",
-        ])
-        return 0, out
-
-    monkeypatch.setattr(ilctop, "run", fake_run)
-    prev = {"101": [1000.0, 1000000]}
-    res, cgn = ilctop._probe_srun("101", "ampere1", True, prev_map=prev)
-    assert "sleep " not in seen_snippets[0]
-    assert res["101"]["cores"] == pytest.approx(2.0)
-    assert res["101"]["gpus"][0]["util"] == 50.0
-    assert cgn == {"101": [1004.0, 9020000]}
 
 
 def test_probe_srun_retry_on_host_failure(monkeypatch):
@@ -160,108 +133,24 @@ def test_probe_srun_retry_on_host_failure(monkeypatch):
         return 0, "@CG\nT1 10.0\nT2 10.25\nU1 202:100000\nU2 202 350000\nAN 202 1024\n"
 
     monkeypatch.setattr(ilctop, "run", fake_run)
-    res, _ = ilctop._probe_srun("201", "furiosa", False, ["202"])
+    res = ilctop._probe_srun("201", "furiosa", False, ["202"])
     assert calls == ["201", "202"]
     assert "201" not in res
     assert res["202"]["cores"] == pytest.approx(1.0)
     assert res["202"]["anon"] == 1024
 
 
-def test_collect_hybrid_splices_fresh_jobs_and_cached_live(monkeypatch, tmp_path):
-    monkeypatch.setattr(ilctop, "_cache_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(ilctop, "ME", "me")
-    snap = dict(
-        v=1,
-        ts=time.time(),
-        has_live=True,
-        running=[
-            dict(user="other", qos="il", nn=1, nodelist="ampere1", gpu=2, cpu=16, excl=False),
-            dict(user="me", qos="il", nn=1, nodelist="ampere2", gpu=1, cpu=8, excl=False),
-        ],
-        live={"10": dict(gpus=[["ampere2", dict(idx=0, util=90.0, mu=10240.0, mt=81920.0, pw=200.0)]],
-                         cores=4.2, anon=1024, mmax=8192)},
-        my_sig=[["10", "R"]],
-        cg_prev={},
-    )
-    monkeypatch.setattr(ilctop, "get_cluster_info", lambda: ({"ampere1": {}}, {"ampere1": {}}))
-    fresh_my = [
-        dict(jobid="10", qos="il", nodes=["ampere2"], node="ampere2", gpu=1, cpu=8, mem=None, excl=False, start=None, name="old"),
-        dict(jobid="11", qos="il", nodes=["ampere3"], node="ampere3", gpu=1, cpu=8, mem=None, excl=False, start=None, name="new"),
-    ]
-    fresh_run = [
-        dict(jobid="10", user="me", qos="il", nn=1, nodelist="ampere2", gpu=1, cpu=8, excl=False),
-        dict(jobid="11", user="me", qos="il", nn=1, nodelist="ampere3", gpu=1, cpu=8, excl=False),
-    ]
-    monkeypatch.setattr(ilctop, "get_my_and_pending", lambda: (fresh_my, fresh_run, {"10", "11"}, []))
-    nodes, running, my, pending, cpus, changed = ilctop._collect_hybrid(snap, no_live=False)
-    assert changed is True
-    assert len(running) == 3
-    assert sum(1 for j in running if j["user"] == "me") == 2
-    assert my[0]["live"]["cores"] == 4.2
-    assert "live" not in my[1]
-
-
-def test_write_snapshot_preserves_live_on_nolive(monkeypatch, tmp_path):
-    monkeypatch.setattr(ilctop, "_cache_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(ilctop, "_ensure_cache_dir", lambda: str(tmp_path))
-    my = [dict(jobid="10", qos="il", nodes=["rambo"], node="rambo", gpu=0, cpu=4, mem=None,
-               excl=False, start=None, name="j",
-               live=dict(gpus=[], cores=1.5, anon=100, mmax=200))]
-    ilctop._write_snapshot(str(tmp_path), {}, [], my, [], {}, {"10": {"rambo": [1.0, 2]}}, has_live=True)
-    my_nl = [dict(jobid="10", qos="il", nodes=["rambo"], node="rambo", gpu=0, cpu=4, mem=None,
-                  excl=False, start=None, name="j")]
-    ilctop._write_snapshot(str(tmp_path), {}, [], my_nl, [], {}, {}, has_live=False)
-    snap = ilctop._read_snapshot()
-    assert snap["has_live"] is True
-    assert snap["live"]["10"]["cores"] == 1.5
-    assert (tmp_path / "screen-0").exists()
-    assert (tmp_path / "screen-1").exists()
-    assert (tmp_path / "screen-n0").exists()
-    assert (tmp_path / "screen-n1").exists()
-
-
-def test_try_fast_screen_hit_and_miss(monkeypatch, tmp_path, capsys):
-    import os
-    monkeypatch.setattr(ilctop, "_cache_dir", lambda: str(tmp_path))
-    monkeypatch.setenv("COLUMNS", "120")
-    monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.delenv("FORCE_COLOR", raising=False)
-    (tmp_path / "daemon.pid").write_text("%d\n" % os.getpid())
-    (tmp_path / "touch").write_text("")
-    ilctop._write_screen_file(str(tmp_path), "screen-0", time.time(), 119, False, "auto", "hello-screen")
-    assert ilctop._try_fast_screen([]) is True
-    assert capsys.readouterr().out == "hello-screen\n"
-    monkeypatch.setenv("COLUMNS", "100")
-    assert ilctop._try_fast_screen([]) is False
-    monkeypatch.setenv("COLUMNS", "120")
-    assert ilctop._try_fast_screen(["-f"]) is False
-    assert ilctop._try_fast_screen(["--json"]) is False
-    (tmp_path / "daemon.pid").write_text("99999999\n")
-    assert ilctop._try_fast_screen([]) is False
-
-
-def test_theme_cache_roundtrip(monkeypatch, tmp_path):
-    monkeypatch.setattr(ilctop, "_cache_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(ilctop, "_ensure_cache_dir", lambda: str(tmp_path))
-    ilctop._save_theme_cache("tty0|xterm||", "dark")
-    assert ilctop._load_theme_cache("tty0|xterm||") == "dark"
-    assert ilctop._load_theme_cache("tty1|xterm||") is None
-
-
 @pytest.mark.parametrize("argv,expected", [
-    ([], (None, False, False, False, False)),
-    (["-n"], (None, True, False, False, False)),
-    (["--no-live"], (None, True, False, False, False)),
-    (["-j"], (None, False, True, False, False)),
-    (["-f"], (None, False, False, True, False)),
-    (["--fresh"], (None, False, False, True, False)),
-    (["--_daemon"], (None, False, False, False, True)),
-    (["--json", "-n"], (None, True, True, False, False)),
-    (["-w"], (5.0, False, False, False, False)),
-    (["-w", "2.5"], (2.5, False, False, False, False)),
-    (["-w", "-n"], (5.0, True, False, False, False)),
-    (["-nj"], (None, True, True, False, False)),
-    (["--watch=3"], (3.0, False, False, False, False)),
+    ([], (None, False, False)),
+    (["-n"], (None, True, False)),
+    (["--no-live"], (None, True, False)),
+    (["-j"], (None, False, True)),
+    (["--json", "-n"], (None, True, True)),
+    (["-w"], (5.0, False, False)),
+    (["-w", "2.5"], (2.5, False, False)),
+    (["-w", "-n"], (5.0, True, False)),
+    (["-nj"], (None, True, True)),
+    (["--watch=3"], (3.0, False, False)),
 ])
 def test_parse_args(argv, expected):
     assert ilctop.parse_args(argv) == expected

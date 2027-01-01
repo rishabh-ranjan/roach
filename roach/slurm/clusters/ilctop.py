@@ -35,28 +35,33 @@ foreground for primary text, so output stays legible across light/dark modes,
 arbitrary terminal colour schemes, and `watch -c ilctop`.
 """
 
+import datetime
 import os
+import re
+import resource
+import socket
+import subprocess
 import sys
+import threading
 import time
 
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("SLURM")}
 ME = os.environ.get("USER") or "?"
+LOCAL_HOST = socket.gethostname().split(".", 1)[0]
 SAMPLE_SECS = 0.25
-CACHE_TTL = 25.0
-CG_PREV_MAX = 60.0
-DAEMON_FAST_INTERVAL = 4.0
-DAEMON_SLOW_INTERVAL = 15.0
-DAEMON_IDLE_EXIT = 600.0
-THEME_TTL = 300.0
-
 
 def _under_watch():
+    """True if an ancestor process is `watch` (which pipes us, hiding the tty).
+
+    procps `watch` forwards ANSI sequences from the command's stdout, so we can
+    keep colour/formatting identical to a direct run -- we just have to notice
+    that we are being watched, since stdout is a pipe.
+    """
     pid = os.getppid()
     for _ in range(4):
         try:
-            with open("/proc/%d/comm" % pid) as f:
-                comm = f.read().strip()
-            with open("/proc/%d/stat" % pid) as f:
-                stat = f.read()
+            comm = open("/proc/%d/comm" % pid).read().strip()
+            stat = open("/proc/%d/stat" % pid).read()
         except OSError:
             return False
         if comm == "watch":
@@ -69,167 +74,6 @@ def _under_watch():
             return False
     return False
 
-
-def _term_cols():
-    try:
-        return os.get_terminal_size().columns
-    except OSError:
-        return 120
-
-
-def term_width():
-    if os.environ.get("COLUMNS", "").isdigit():
-        return int(os.environ["COLUMNS"])
-    if sys.stdout.isatty():
-        return _term_cols()
-    try:
-        with open("/dev/tty") as t:
-            return os.get_terminal_size(t.fileno()).columns
-    except Exception:
-        return _term_cols()
-
-
-def _cache_dir():
-    if os.environ.get("ILCTOP_NO_CACHE"):
-        return None
-    safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in ME)
-    return os.path.join("/tmp", "ilctop-%d-%s" % (os.getuid(), safe))
-
-
-def _theme_key():
-    tty = ""
-    try:
-        tty = os.ttyname(sys.stdout.fileno())
-    except OSError:
-        pass
-    return "|".join((
-        tty,
-        os.environ.get("TERM", ""),
-        os.environ.get("COLORFGBG", ""),
-        os.environ.get("TMUX_PANE", ""),
-    ))
-
-
-def _colorfgbg_theme():
-    parts = os.environ.get("COLORFGBG", "").split(";")
-    if len(parts) < 2 or not parts[-1].isdigit():
-        return None
-    bg = int(parts[-1])
-    if bg == 7 or 9 <= bg <= 15:
-        return "light"
-    if 0 <= bg <= 8:
-        return "dark"
-    return None
-
-
-def _load_theme_cache(key):
-    d = _cache_dir()
-    if not d:
-        return None
-    try:
-        with open(os.path.join(d, "theme")) as f:
-            parts = f.read().strip().split("\t")
-        if len(parts) == 3 and parts[1] == key and parts[2] in ("light", "dark", "auto"):
-            if time.time() - float(parts[0]) < THEME_TTL:
-                return parts[2]
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def _script_stamp():
-    try:
-        if os.path.isfile(__file__):
-            return str(int(os.path.getmtime(__file__)))
-    except OSError:
-        pass
-    return "0"
-
-
-def _try_fast_screen(argv):
-    if argv not in ([], ["-n"], ["--no-live"]):
-        return False
-    d = _cache_dir()
-    if not d or not os.path.isdir("/dfs/user"):
-        return False
-    no_live = bool(argv)
-    watch_mode = _under_watch()
-    use_color = 1 if ((sys.stdout.isatty() or "FORCE_COLOR" in os.environ or watch_mode)
-                      and "NO_COLOR" not in os.environ) else 0
-    if use_color:
-        env_t = os.environ.get("TOP_THEME", "").lower()
-        if env_t in ("light", "dark", "auto"):
-            theme = env_t
-        elif watch_mode or not (sys.stdin.isatty() and sys.stdout.isatty()):
-            theme = _colorfgbg_theme() or "auto"
-        else:
-            theme = _load_theme_cache(_theme_key())
-            if theme is None:
-                return False
-    else:
-        theme = "auto"
-    try:
-        with open(os.path.join(d, "daemon.pid")) as f:
-            pid = int(f.read().strip())
-        os.kill(pid, 0)
-    except (OSError, ValueError):
-        return False
-    fname = ("screen-n%d" if no_live else "screen-%d") % use_color
-    try:
-        with open(os.path.join(d, fname), "rb") as f:
-            raw = f.read()
-    except OSError:
-        return False
-    hdr, sep, body = raw.partition(b"\n")
-    if not sep:
-        return False
-    parts = hdr.decode("ascii", "ignore").split("\t")
-    if len(parts) != 5:
-        return False
-    try:
-        ts = float(parts[0])
-        hw = int(parts[1])
-        huc = int(parts[2])
-    except ValueError:
-        return False
-    now = time.time()
-    width = max(20, term_width() - 1)
-    if (now - ts) > CACHE_TTL or hw != width or huc != use_color:
-        return False
-    if use_color and parts[3] != theme:
-        return False
-    stamp = _script_stamp()
-    if stamp != "0" and parts[4] != stamp:
-        return False
-    tp = os.path.join(d, "touch")
-    try:
-        os.utime(tp, None)
-    except OSError:
-        pass
-    if (now - ts) > 1.5:
-        try:
-            import signal
-            os.kill(pid, signal.SIGUSR1)
-        except OSError:
-            pass
-    sys.stdout.buffer.write(body)
-    sys.stdout.buffer.flush()
-    return True
-
-
-if __name__ == "__main__":
-    if _try_fast_screen(sys.argv[1:]):
-        os._exit(0)
-
-import datetime
-import re
-import resource
-import socket
-import subprocess
-import threading
-
-ENV = {k: v for k, v in os.environ.items() if not k.startswith("SLURM")}
-LOCAL_HOST = socket.gethostname().split(".", 1)[0]
 
 WATCH_MODE = _under_watch()
 USE_COLOR = ((sys.stdout.isatty() or "FORCE_COLOR" in os.environ or WATCH_MODE)
@@ -303,51 +147,26 @@ def _query_bg_luminance():
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
-def _ensure_cache_dir():
-    d = _cache_dir()
-    if not d:
+def _colorfgbg_theme():
+    parts = os.environ.get("COLORFGBG", "").split(";")
+    if len(parts) < 2 or not parts[-1].isdigit():
         return None
-    try:
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        st = os.lstat(d)
-        if st.st_uid != os.getuid() or not os.path.isdir(d) or os.path.islink(d):
-            return None
-        return d
-    except OSError:
-        return None
-
-
-def _save_theme_cache(key, theme):
-    d = _ensure_cache_dir()
-    if not d:
-        return
-    tmp = os.path.join(d, "theme.%d" % os.getpid())
-    dst = os.path.join(d, "theme")
-    try:
-        with open(tmp, "w") as f:
-            f.write("%.3f\t%s\t%s\n" % (time.time(), key, theme))
-        os.replace(tmp, dst)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    bg = int(parts[-1])
+    if bg == 7 or 9 <= bg <= 15:
+        return "light"
+    if 0 <= bg <= 8:
+        return "dark"
+    return None
 
 
 def detect_theme():
     env = os.environ.get("TOP_THEME", "").lower()
     if env in PALETTES:
         return env
-    if WATCH_MODE or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return _colorfgbg_theme() or "auto"
-    key = _theme_key()
-    cached = _load_theme_cache(key)
-    if cached is not None:
-        return cached
     lum = _query_bg_luminance()
-    theme = ("light" if lum >= 0.5 else "dark") if lum is not None else (_colorfgbg_theme() or "auto")
-    _save_theme_cache(key, theme)
-    return theme
+    if lum is not None:
+        return "light" if lum >= 0.5 else "dark"
+    return _colorfgbg_theme() or "auto"
 
 
 def init_palette(theme="auto"):
@@ -380,16 +199,31 @@ def disp_type(t):
     return GPU_TYPE_DISP.get(t, t)
 
 
-def _find_bin(name):
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        p = os.path.join(d, name)
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            return p
-    return None
+def _term_cols():
+    try:
+        return os.get_terminal_size().columns
+    except OSError:
+        return 120
 
 
 def _has_bin(name):
-    return _find_bin(name) is not None
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return True
+    return False
+
+
+def term_width():
+    if os.environ.get("COLUMNS", "").isdigit():
+        return int(os.environ["COLUMNS"])
+    if sys.stdout.isatty():
+        return _term_cols()
+    try:
+        with open("/dev/tty") as t:
+            return os.get_terminal_size(t.fileno()).columns
+    except Exception:
+        return _term_cols()
 
 
 def paint(s, *codes):
@@ -886,66 +720,43 @@ def _read_local_mem(cg_dir):
     return anon, mmax
 
 
-def _probe_srun(jid, node, want_gpu, extra_jids=(), prev_map=None):
+def _probe_srun(jid, node, want_gpu, extra_jids=()):
     all_jids = [jid] + list(extra_jids)
-    use_prev = bool(prev_map) and all(j in prev_map for j in all_jids)
-    if use_prev:
-        gpu_cmd = (
-            'nvidia-smi --query-gpu=index,utilization.gpu,memory.used,'
-            'memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null\n'
-        ) if want_gpu else ""
-        snippet = (
-            'C=/sys/fs/cgroup/system.slice/slurmstepd.scope\n'
-            'S="$C/job_%s/step_${SLURM_STEP_ID}"\n'
-            'JIDS="%s"\n'
-            '%s'
-            'T2=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
-            'read -r _ S2 < "$S/cpu.stat" 2>/dev/null\n'
-            'echo @CG\n'
-            'echo "T2 $T2"\n'
-            'echo "S2 $S2"\n'
-            'for j in $JIDS; do\n'
-            '  read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && echo "U2 $j $u"\n'
-            '  while read -r k v; do [ "$k" = anon ] && { echo "AN $j $v"; break; }; done < "$C/job_$j/memory.stat" 2>/dev/null\n'
-            '  read -r mx < "$C/job_$j/memory.max" 2>/dev/null && echo "MX $j $mx"\n'
-            'done\n'
-        ) % (jid, " ".join(all_jids), gpu_cmd)
-    else:
-        gpu_block = (
-            'sleep %.2f & sp=$!\n'
-            'nvidia-smi --query-gpu=index,utilization.gpu,memory.used,'
-            'memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null\n'
-            'wait $sp\n'
-        ) % SAMPLE_SECS if want_gpu else 'sleep %.2f\n' % SAMPLE_SECS
-        snippet = (
-            'C=/sys/fs/cgroup/system.slice/slurmstepd.scope\n'
-            'S="$C/job_%s/step_${SLURM_STEP_ID}"\n'
-            'JIDS="%s"\n'
-            'T1=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
-            'read -r _ S1 < "$S/cpu.stat" 2>/dev/null\n'
-            'U1=""\n'
-            'for j in $JIDS; do read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && U1="$U1 $j:$u"; done\n'
-            '%s'
-            'T2=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
-            'read -r _ S2 < "$S/cpu.stat" 2>/dev/null\n'
-            'echo @CG\n'
-            'echo "T1 $T1"\n'
-            'echo "T2 $T2"\n'
-            'echo "S1 $S1"\n'
-            'echo "S2 $S2"\n'
-            'echo "U1$U1"\n'
-            'for j in $JIDS; do\n'
-            '  read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && echo "U2 $j $u"\n'
-            '  while read -r k v; do [ "$k" = anon ] && { echo "AN $j $v"; break; }; done < "$C/job_$j/memory.stat" 2>/dev/null\n'
-            '  read -r mx < "$C/job_$j/memory.max" 2>/dev/null && echo "MX $j $mx"\n'
-            'done\n'
-        ) % (jid, " ".join(all_jids), gpu_block)
+    gpu_block = (
+        'sleep %.2f & sp=$!\n'
+        'nvidia-smi --query-gpu=index,utilization.gpu,memory.used,'
+        'memory.total,power.draw --format=csv,noheader,nounits 2>/dev/null\n'
+        'wait $sp\n'
+    ) % SAMPLE_SECS if want_gpu else 'sleep %.2f\n' % SAMPLE_SECS
+    snippet = (
+        'C=/sys/fs/cgroup/system.slice/slurmstepd.scope\n'
+        'S="$C/job_%s/step_${SLURM_STEP_ID}"\n'
+        'JIDS="%s"\n'
+        'T1=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
+        'read -r _ S1 < "$S/cpu.stat" 2>/dev/null\n'
+        'U1=""\n'
+        'for j in $JIDS; do read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && U1="$U1 $j:$u"; done\n'
+        '%s'
+        'T2=${EPOCHREALTIME:-$(date +%%s.%%N)}\n'
+        'read -r _ S2 < "$S/cpu.stat" 2>/dev/null\n'
+        'echo @CG\n'
+        'echo "T1 $T1"\n'
+        'echo "T2 $T2"\n'
+        'echo "S1 $S1"\n'
+        'echo "S2 $S2"\n'
+        'echo "U1$U1"\n'
+        'for j in $JIDS; do\n'
+        '  read -r _ u < "$C/job_$j/cpu.stat" 2>/dev/null && echo "U2 $j $u"\n'
+        '  while read -r k v; do [ "$k" = anon ] && { echo "AN $j $v"; break; }; done < "$C/job_$j/memory.stat" 2>/dev/null\n'
+        '  read -r mx < "$C/job_$j/memory.max" 2>/dev/null && echo "MX $j $mx"\n'
+        'done\n'
+    ) % (jid, " ".join(all_jids), gpu_block)
     _, out = run(["srun", "--jobid", jid, "--overlap", "--mem=0", "-D", "/tmp",
                   "-w", node, "--ntasks=1", "bash", "-c", snippet], timeout=30)
     if "@CG" not in out:
         if extra_jids:
-            return _probe_srun(extra_jids[0], node, False, extra_jids[1:], prev_map)
-        return {}, {}
+            return _probe_srun(extra_jids[0], node, False, extra_jids[1:])
+        return {}
     head, tail = out.split("@CG", 1)
     gpus = []
     for ln in head.splitlines():
@@ -988,29 +799,16 @@ def _probe_srun(jid, node, want_gpu, extra_jids=(), prev_map=None):
             an[p[1]] = int(p[2])
         elif tag == "MX" and len(p) >= 3 and p[2].isdigit():
             mx[p[1]] = int(p[2])
+    dt = (t2 - t1) if (t1 is not None and t2 is not None and t2 > t1) else None
+    step_du = (s2 - s1) if (s1 is not None and s2 is not None) else 0
     results = {}
-    cg_next = {}
     for j in all_jids:
         cores = None
-        if use_prev:
-            if t2 is not None and j in u2:
-                tp, up = prev_map[j]
-                dt = t2 - tp
-                if 0.05 <= dt <= CG_PREV_MAX and u2[j] >= up:
-                    du = u2[j] - up
-                    if j == jid and s2 is not None:
-                        du = max(0, du - s2)
-                    cores = du / 1e6 / dt
-        else:
-            dt = (t2 - t1) if (t1 is not None and t2 is not None and t2 > t1) else None
-            step_du = (s2 - s1) if (s1 is not None and s2 is not None) else 0
-            if dt is not None and j in u1 and j in u2:
-                du = u2[j] - u1[j]
-                if j == jid:
-                    du = max(0, du - step_du)
-                cores = du / 1e6 / dt
-        if t2 is not None and j in u2:
-            cg_next[j] = [t2, u2[j]]
+        if dt is not None and j in u1 and j in u2:
+            du = u2[j] - u1[j]
+            if j == jid:
+                du = max(0, du - step_du)
+            cores = du / 1e6 / dt
         if j == jid or cores is not None or j in an or j in mx:
             results[j] = dict(
                 node=node,
@@ -1019,7 +817,7 @@ def _probe_srun(jid, node, want_gpu, extra_jids=(), prev_map=None):
                 mmax=mx.get(j),
                 cores=cores,
             )
-    return results, cg_next
+    return results
 
 
 def collect_node(task):
@@ -1041,7 +839,7 @@ def collect_node(task):
                 return dict(node=node, gpus=[], anon=anon, mmax=mmax, cores=cores)
         except OSError:
             pass
-    return _probe_srun(jid, node, job["gpu"] > 0)[0].get(jid)
+    return _probe_srun(jid, node, job["gpu"] > 0).get(jid)
 
 
 # --- user -> single character ------------------------------------------------
@@ -1579,257 +1377,7 @@ def fmt_eta(dt, now):
     return "%dd%02dh%02dm" % (d, h, m)
 
 
-def _my_sig(my, pending):
-    return sorted([[j["jobid"], "R"] for j in my] + [[p["jobid"], "PD"] for p in pending])
-
-
-def _read_snapshot():
-    d = _cache_dir()
-    if not d:
-        return None
-    try:
-        import json
-        with open(os.path.join(d, "snapshot.json")) as f:
-            snap = json.load(f)
-        if isinstance(snap, dict) and snap.get("v") == 2:
-            return snap
-    except Exception:
-        pass
-    return None
-
-
-def _load_view(d):
-    try:
-        with open(os.path.join(d, "view")) as f:
-            parts = f.read().strip().split("\t")
-        if len(parts) == 2 and parts[0].isdigit() and parts[1] in PALETTES:
-            return max(20, int(parts[0])), parts[1]
-    except OSError:
-        pass
-    return max(20, term_width() - 1), THEME
-
-
-def _save_view(d, width, theme):
-    if not d:
-        return
-    dst = os.path.join(d, "view")
-    want = "%d\t%s\n" % (width, theme)
-    try:
-        with open(dst) as f:
-            if f.read() == want:
-                return
-    except OSError:
-        pass
-    tmp = os.path.join(d, "view.%d" % os.getpid())
-    try:
-        with open(tmp, "w") as f:
-            f.write(want)
-        os.replace(tmp, dst)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def _write_screen_file(d, name, ts, width, use_color, theme, text):
-    tmp = os.path.join(d, "%s.%d" % (name, os.getpid()))
-    dst = os.path.join(d, name)
-    hdr = "%.3f\t%d\t%d\t%s\t%s\n" % (ts, width, 1 if use_color else 0, theme, _script_stamp())
-    try:
-        with open(tmp, "w") as f:
-            f.write(hdr)
-            f.write(text)
-            f.write("\n")
-        os.replace(tmp, dst)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def _render_with(nodes, running, my, pending, cpus, width, use_color, theme):
-    global USE_COLOR
-    old_c, old_t = USE_COLOR, THEME
-    try:
-        USE_COLOR = use_color
-        if use_color:
-            init_palette(theme)
-        return "\n".join(render(nodes, running, my, pending, cpus, width))
-    finally:
-        USE_COLOR = old_c
-        init_palette(old_t)
-
-
-def _write_screens(d, ts, nodes, running, my, pending, cpus, has_live, width=None, theme=None):
-    if not d:
-        return
-    vw, vt = _load_view(d)
-    w = width if width is not None else vw
-    t = theme if theme is not None else vt
-    if has_live:
-        _write_screen_file(d, "screen-1", ts, w, True, t,
-                           _render_with(nodes, running, my, pending, cpus, w, True, t))
-        _write_screen_file(d, "screen-0", ts, w, False, "auto",
-                           _render_with(nodes, running, my, pending, cpus, w, False, "auto"))
-    my_nl = [{k: v for k, v in j.items() if k != "live"} for j in my]
-    _write_screen_file(d, "screen-n1", ts, w, True, t,
-                       _render_with(nodes, running, my_nl, pending, cpus, w, True, t))
-    _write_screen_file(d, "screen-n0", ts, w, False, "auto",
-                       _render_with(nodes, running, my_nl, pending, cpus, w, False, "auto"))
-
-
-def _ser_my(my):
-    out = []
-    for j in my:
-        r = dict(j)
-        r["start"] = r["start"].isoformat() if r.get("start") else None
-        out.append(r)
-    return out
-
-
-def _deser_my(my, keep_live):
-    out = []
-    for j in my:
-        r = dict(j)
-        r["start"] = parse_time(r["start"]) if r.get("start") else None
-        if not keep_live:
-            r.pop("live", None)
-        out.append(r)
-    return out
-
-
-def _ser_pending(pending):
-    out = []
-    for p in pending:
-        r = dict(p)
-        r["eta"] = r["eta"].isoformat() if r.get("eta") else None
-        out.append(r)
-    return out
-
-
-def _deser_pending(pending):
-    out = []
-    for p in pending:
-        r = dict(p)
-        r["eta"] = parse_time(r["eta"]) if r.get("eta") else None
-        out.append(r)
-    return out
-
-
-def _write_snapshot(d, nodes, running, my, pending, cpus, cg_next, has_live,
-                    width=None, theme=None):
-    if not d:
-        return
-    if not has_live:
-        old = _read_snapshot()
-        if old and old.get("has_live") and (time.time() - old.get("ts", 0)) < CACHE_TTL:
-            return
-    import json
-    ts = time.time()
-    payload = dict(
-        v=2,
-        ts=ts,
-        has_live=has_live,
-        nodes=nodes,
-        cpus=cpus,
-        running=running,
-        my=_ser_my(my),
-        pending=_ser_pending(pending),
-        live={j["jobid"]: j["live"] for j in my if j.get("live")} if has_live else {},
-        my_sig=_my_sig(my, pending),
-        cg_prev=cg_next or {},
-    )
-    tmp = os.path.join(d, "snapshot.json.%d" % os.getpid())
-    dst = os.path.join(d, "snapshot.json")
-    try:
-        with open(tmp, "w") as f:
-            json.dump(payload, f, separators=(",", ":"))
-        os.replace(tmp, dst)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-    _write_screens(d, ts, nodes, running, my, pending, cpus, has_live, width, theme)
-
-
-def _touch_cache():
-    d = _ensure_cache_dir()
-    if not d:
-        return None
-    p = os.path.join(d, "touch")
-    try:
-        os.utime(p, None)
-    except OSError:
-        try:
-            with open(p, "w"):
-                pass
-        except OSError:
-            pass
-    return d
-
-
-def _touch_mtime(d):
-    try:
-        return os.path.getmtime(os.path.join(d, "touch"))
-    except OSError:
-        return 0.0
-
-
-def _daemon_pid(d):
-    try:
-        with open(os.path.join(d, "daemon.pid")) as f:
-            pid = int(f.read().strip())
-        os.kill(pid, 0)
-        return pid
-    except (OSError, ValueError):
-        return None
-
-
-def _poke_daemon(d):
-    if not d:
-        return
-    pid = _daemon_pid(d)
-    if pid:
-        try:
-            import signal
-            os.kill(pid, signal.SIGUSR1)
-        except OSError:
-            pass
-
-
-def _daemon_script():
-    try:
-        if os.path.isfile(__file__):
-            return os.path.abspath(__file__)
-    except OSError:
-        pass
-    return _find_bin("ilctop")
-
-
-def _ensure_daemon(d):
-    if not d or _daemon_pid(d) is not None:
-        return
-    script = _daemon_script()
-    if not script:
-        return
-    try:
-        subprocess.Popen(
-            [sys.executable, script, "--_daemon"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
-            env=ENV,
-        )
-    except OSError:
-        pass
-
-
-def _collect_full(no_live, cg_prev=None):
+def collect(no_live):
     self_snap = None
     if not no_live:
         sjid = _self_cgroup_jobid()
@@ -1847,13 +1395,6 @@ def _collect_full(no_live, cg_prev=None):
     live_threads = []
     live_res = {}
     local_snaps = []
-    cg_next = {}
-    cg_lock = threading.Lock()
-    prev_by_node = {}
-    if cg_prev:
-        for jid, nmap in cg_prev.items():
-            for nd, pair in nmap.items():
-                prev_by_node.setdefault(nd, {})[jid] = pair
 
     def t_cluster():
         res["cluster"] = get_cluster_info()
@@ -1873,30 +1414,11 @@ def _collect_full(no_live, cg_prev=None):
             res["tasks"] = tasks
             remote_gpu = {}
             remote_cpu = {}
-            now_wall = time.time()
-            local_prev = prev_by_node.get(LOCAL_HOST, {})
             for idx, (j, nd) in enumerate(tasks):
                 if not nd:
                     continue
                 jid = j["jobid"]
                 if j["gpu"] == 0 and nd == LOCAL_HOST:
-                    if jid in local_prev:
-                        tp, up = local_prev[jid]
-                        dt = now_wall - tp
-                        if 0.2 <= dt <= CG_PREV_MAX:
-                            cg = "/sys/fs/cgroup/system.slice/slurmstepd.scope/job_" + jid
-                            try:
-                                u2 = _read_cg_usec(cg + "/cpu.stat")
-                                t2 = time.time()
-                                if u2 is not None and u2 >= up and t2 > tp:
-                                    anon, mmax = _read_local_mem(cg)
-                                    cores = (u2 - up) / 1e6 / (t2 - tp)
-                                    live_res[idx] = dict(node=LOCAL_HOST, gpus=[], anon=anon, mmax=mmax, cores=cores)
-                                    with cg_lock:
-                                        cg_next.setdefault(jid, {})[LOCAL_HOST] = [t2, u2]
-                                    continue
-                            except OSError:
-                                pass
                     if self_snap and jid == self_snap[0]:
                         local_snaps.append((idx, jid, self_snap[1], self_snap[2], self_snap[3], True))
                         continue
@@ -1925,18 +1447,13 @@ def _collect_full(no_live, cg_prev=None):
             sem = threading.Semaphore(32)
             for nd, (host_idx, host_jid), want_gpu, extras in batches:
                 sem.acquire()
-                nd_prev = prev_by_node.get(nd)
 
-                def probe(node=nd, h_idx=host_idx, h_jid=host_jid, wg=want_gpu, ex=extras, pm=nd_prev):
+                def probe(node=nd, h_idx=host_idx, h_jid=host_jid, wg=want_gpu, ex=extras):
                     try:
-                        out_map, cgn = _probe_srun(h_jid, node, wg, [j for _, j in ex], pm)
+                        out_map = _probe_srun(h_jid, node, wg, [j for _, j in ex])
                         live_res[h_idx] = out_map.get(h_jid)
                         for e_idx, e_jid in ex:
                             live_res[e_idx] = out_map.get(e_jid)
-                        if cgn:
-                            with cg_lock:
-                                for j_k, pair in cgn.items():
-                                    cg_next.setdefault(j_k, {})[node] = pair
                     finally:
                         sem.release()
 
@@ -1971,7 +1488,6 @@ def _collect_full(no_live, cg_prev=None):
             try:
                 u2 = _read_cg_usec(cg + "/cpu.stat")
                 t2 = time.monotonic_ns()
-                tw = time.time()
                 anon, mmax = _read_local_mem(cg)
                 cores = None
                 if u2 is not None and t2 > t1:
@@ -1979,13 +1495,9 @@ def _collect_full(no_live, cg_prev=None):
                     if is_self:
                         du = max(0, du - self_du)
                     cores = du / 1e6 / ((t2 - t1) / 1e9)
-                    cg_next.setdefault(jid, {})[LOCAL_HOST] = [tw, u2]
                 live_res[idx] = dict(node=LOCAL_HOST, gpus=[], anon=anon, mmax=mmax, cores=cores)
             except OSError:
-                out_map, cgn = _probe_srun(jid, LOCAL_HOST, False)
-                live_res[idx] = out_map.get(jid)
-                if jid in cgn:
-                    cg_next.setdefault(jid, {})[LOCAL_HOST] = cgn[jid]
+                live_res[idx] = _probe_srun(jid, LOCAL_HOST, False).get(jid)
 
     nodes, cpus = res["cluster"]
     running = res["running"]
@@ -2010,162 +1522,11 @@ def _collect_full(no_live, cg_prev=None):
                 cores=sum(cores) if cores else None,
                 anon=sum(anon) if anon else None,
                 mmax=sum(mmax) if mmax else None)
-    return nodes, running, my, pending, cpus, cg_next
-
-
-def _collect_hybrid(snap, no_live):
-    res = {}
-
-    def t_cluster():
-        res["cluster"] = get_cluster_info()
-
-    def t_my():
-        res["mine"] = get_my_and_pending()
-
-    th_c = threading.Thread(target=t_cluster)
-    th_m = threading.Thread(target=t_my)
-    th_c.start()
-    th_m.start()
-    th_c.join()
-    th_m.join()
-    nodes, cpus = res["cluster"]
-    my, my_run, _my_ids, pending = res["mine"]
-    running = [j for j in snap.get("running", ()) if j.get("user") != ME] + my_run
-    if not no_live:
-        live_map = snap.get("live") or {}
-        for j in my:
-            lv = live_map.get(j["jobid"])
-            if lv:
-                j["live"] = lv
-    changed = _my_sig(my, pending) != snap.get("my_sig")
-    return nodes, running, my, pending, cpus, changed
-
-
-def collect(no_live, fresh=False, use_daemon=True, hybrid=False):
-    d = _touch_cache() if use_daemon else _ensure_cache_dir()
-    snap = _read_snapshot() if d else None
-    now = time.time()
-    age = (now - snap.get("ts", 0)) if snap else None
-    if not fresh and snap and age <= CACHE_TTL and (no_live or snap.get("has_live")):
-        if use_daemon:
-            _ensure_daemon(d)
-        if hybrid:
-            nodes, running, my, pending, cpus, changed = _collect_hybrid(snap, no_live)
-            if use_daemon and (changed or age > DAEMON_FAST_INTERVAL):
-                _poke_daemon(d)
-            return nodes, running, my, pending, cpus
-        if use_daemon and age > 1.5:
-            _poke_daemon(d)
-        return (
-            snap["nodes"],
-            snap["running"],
-            _deser_my(snap["my"], keep_live=not no_live),
-            _deser_pending(snap["pending"]),
-            snap["cpus"],
-        )
-    cg_prev = snap.get("cg_prev") if (snap and 0.25 <= age <= CG_PREV_MAX) else None
-    nodes, running, my, pending, cpus, cg_next = _collect_full(no_live, cg_prev=cg_prev)
-    _write_snapshot(d, nodes, running, my, pending, cpus, cg_next, has_live=not no_live)
-    if use_daemon:
-        _ensure_daemon(d)
     return nodes, running, my, pending, cpus
 
 
-def run_daemon():
-    import fcntl
-    import signal
-
-    d = _ensure_cache_dir()
-    if not d:
-        return
-    lock_path = os.path.join(d, "daemon.lock")
-    try:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return
-    pid_path = os.path.join(d, "daemon.pid")
-    tmp_pid = os.path.join(d, "daemon.pid.%d" % os.getpid())
-    try:
-        with open(tmp_pid, "w") as f:
-            f.write("%d\n" % os.getpid())
-        os.replace(tmp_pid, pid_path)
-    except OSError:
-        pass
-    try:
-        os.nice(10)
-    except OSError:
-        pass
-
-    script = _daemon_script()
-    try:
-        script_mtime = os.path.getmtime(script) if script else None
-    except OSError:
-        script_mtime = None
-
-    wake = threading.Event()
-    stop = [False]
-
-    def on_wake(_sig, _frm):
-        wake.set()
-
-    def on_stop(_sig, _frm):
-        stop[0] = True
-        wake.set()
-
-    signal.signal(signal.SIGUSR1, on_wake)
-    signal.signal(signal.SIGTERM, on_stop)
-    signal.signal(signal.SIGINT, on_stop)
-
-    snap = _read_snapshot()
-    now = time.time()
-    cg_prev = snap.get("cg_prev") if (snap and (now - snap.get("ts", 0)) <= CG_PREV_MAX) else None
-    if _touch_mtime(d) == 0.0:
-        _touch_cache()
-    if snap and snap.get("has_live") and (now - snap.get("ts", 0)) < DAEMON_FAST_INTERVAL:
-        wake.wait(DAEMON_FAST_INTERVAL - (now - snap.get("ts", 0)))
-
-    try:
-        while not stop[0]:
-            if script and script_mtime is not None:
-                try:
-                    if os.path.getmtime(script) != script_mtime:
-                        break
-                except OSError:
-                    break
-            idle = time.time() - _touch_mtime(d)
-            if idle > DAEMON_IDLE_EXIT:
-                break
-            wake.clear()
-            try:
-                nodes, running, my, pending, cpus, cg_next = _collect_full(False, cg_prev=cg_prev)
-                cg_prev = cg_next
-                _write_snapshot(d, nodes, running, my, pending, cpus, cg_next, has_live=True)
-            except Exception:
-                pass
-            idle = time.time() - _touch_mtime(d)
-            if idle > DAEMON_IDLE_EXIT:
-                break
-            wait_s = DAEMON_FAST_INTERVAL if idle < 60.0 else DAEMON_SLOW_INTERVAL
-            if wake.is_set():
-                time.sleep(0.3)
-            else:
-                wake.wait(wait_s)
-    finally:
-        try:
-            with open(pid_path) as f:
-                if f.read().strip() == str(os.getpid()):
-                    os.unlink(pid_path)
-        except OSError:
-            pass
-        try:
-            os.close(lock_fd)
-        except OSError:
-            pass
-
-
-def build(no_live, data=None, fresh=False):
-    nodes, running, my, pending, cpus = collect(no_live, fresh=fresh) if data is None else data
+def build(no_live, data=None):
+    nodes, running, my, pending, cpus = collect(no_live) if data is None else data
     width = max(20, term_width() - 1)
     return render(nodes, running, my, pending, cpus, width)
 
@@ -2225,34 +1586,6 @@ def as_json(nodes, running, my, pending, cpus):
                       nodes=p["nn"], exclusive=p["excl"]) for p in pending])
 
 
-def _ssh_mux_path():
-    sock = "/tmp/ilctop-ssh-%d-ilc" % os.getuid()
-    if os.path.exists(sock):
-        try:
-            p = subprocess.run(
-                ["ssh", "-O", "check", "-o", "ControlPath=" + sock, "ilc"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=3,
-            )
-            if p.returncode == 0:
-                return sock
-            os.unlink(sock)
-        except OSError:
-            pass
-    try:
-        p = subprocess.run(
-            ["ssh", "-MNf", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-             "-o", "ControlPersist=300", "-o", "ControlPath=" + sock, "ilc"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=10,
-        )
-        if p.returncode == 0 and os.path.exists(sock):
-            return sock
-    except Exception:
-        pass
-    return None
-
-
 def run_remote(argv, capture=False):
     import shlex
     parts = [
@@ -2264,9 +1597,6 @@ def run_remote(argv, capture=False):
     args_str = (" " + " ".join(shlex.quote(a) for a in argv)) if argv else ""
     remote = "%s exec python3 -%s" % (" ".join(parts), args_str)
     cmd = ["ssh"]
-    sock = _ssh_mux_path()
-    if sock:
-        cmd += ["-o", "ControlPath=" + sock]
     if not sys.stdin.isatty():
         cmd += ["-o", "BatchMode=yes"]
     cmd += ["ilc", "sh -c " + shlex.quote(remote)]
@@ -2277,12 +1607,10 @@ def run_remote(argv, capture=False):
 
 def parse_args(argv):
     if not argv:
-        return None, False, False, False, False
+        return None, False, False
     watch = None
     no_live = False
     as_j = False
-    fresh = False
-    daemon = False
     i = 0
     ok = True
     while i < len(argv):
@@ -2291,10 +1619,6 @@ def parse_args(argv):
             no_live = True
         elif a in ("-j", "--json"):
             as_j = True
-        elif a in ("-f", "--fresh"):
-            fresh = True
-        elif a == "--_daemon":
-            daemon = True
         elif a in ("-w", "--watch"):
             if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
                 try:
@@ -2309,7 +1633,7 @@ def parse_args(argv):
             break
         i += 1
     if ok:
-        return watch, no_live, as_j, fresh, daemon
+        return watch, no_live, as_j
     import argparse
     ap = argparse.ArgumentParser(description="at-a-glance ILC cluster GPU/job view")
     ap.add_argument("-w", "--watch", nargs="?", type=float, const=5.0, default=None,
@@ -2318,32 +1642,19 @@ def parse_args(argv):
                     help="skip per-job srun probes (SLURM allocation view only, fast)")
     ap.add_argument("-j", "--json", action="store_true",
                     help="print the data as json, for scripts and agents")
-    ap.add_argument("-f", "--fresh", action="store_true",
-                    help="bypass cache and probe synchronously")
-    ap.add_argument("--_daemon", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
-    return args.watch, args.no_live, args.json, args.fresh, args._daemon
+    return args.watch, args.no_live, args.json
 
 
 def main():
-    if _try_fast_screen(sys.argv[1:]):
-        return
-
-    watch, no_live, as_j, fresh, daemon = parse_args(sys.argv[1:])
-
-    if daemon:
-        if os.path.isdir("/dfs/user") and _has_bin("sinfo"):
-            run_daemon()
-        return
+    watch, no_live, as_j = parse_args(sys.argv[1:])
 
     if not (os.path.isdir("/dfs/user") and _has_bin("sinfo")):
         if USE_COLOR and not as_j:
             init_palette(detect_theme())
         if os.environ.get("ILCTOP_REMOTE"):
             sys.exit("ilctop: ILC cluster not found on remote host")
-        rargs = ((["-n"] if no_live else [])
-                 + (["--json"] if as_j else [])
-                 + (["-f"] if fresh else []))
+        rargs = (["-n"] if no_live else []) + (["--json"] if as_j else [])
         try:
             if watch:
                 sys.exit(run_remote(rargs + ["-w", str(watch)]).returncode)
@@ -2355,55 +1666,34 @@ def main():
 
     if as_j:
         import json
-        print(json.dumps(as_json(*collect(no_live, fresh=fresh, hybrid=True)), indent=1))
+        print(json.dumps(as_json(*collect(no_live)), indent=1))
         return
 
-    d = _ensure_cache_dir()
-    width = max(20, term_width() - 1)
     first_data = None
     if USE_COLOR:
         box = {}
 
         def bg():
-            box["data"] = collect(no_live, fresh=fresh or bool(watch), use_daemon=not watch)
+            box["data"] = collect(no_live)
 
         th = threading.Thread(target=bg)
         th.start()
         init_palette(detect_theme())
-        if d:
-            _save_view(d, width, THEME)
         th.join()
         first_data = box["data"]
-    elif d and not os.path.exists(os.path.join(d, "view")):
-        _save_view(d, width, "auto")
 
     if watch:
-        cg_prev = None
         try:
             while True:
-                if first_data is not None:
-                    out = "\n".join(render(*first_data, width))
-                    first_data = None
-                else:
-                    nodes, running, my, pending, cpus, cg_next = _collect_full(no_live, cg_prev=cg_prev)
-                    cg_prev = cg_next
-                    _write_snapshot(d, nodes, running, my, pending, cpus, cg_next,
-                                    has_live=not no_live, width=width, theme=THEME)
-                    out = "\n".join(render(nodes, running, my, pending, cpus, width))
+                out = "\n".join(build(no_live, first_data))
+                first_data = None
                 sys.stdout.write("\033[H\033[2J" + out + "\n")
                 sys.stdout.flush()
                 time.sleep(watch)
         except KeyboardInterrupt:
             pass
     else:
-        data = first_data if first_data is not None else collect(no_live, fresh=fresh)
-        out = "\n".join(render(*data, width))
-        if d:
-            snap = _read_snapshot()
-            ts = snap["ts"] if snap else time.time()
-            fname = ("screen-n%d" if no_live else "screen-%d") % (1 if USE_COLOR else 0)
-            _write_screen_file(d, fname, ts, width, USE_COLOR, THEME if USE_COLOR else "auto", out)
-        print(out)
+        print("\n".join(build(no_live, first_data)))
 
 
 if __name__ == "__main__":
